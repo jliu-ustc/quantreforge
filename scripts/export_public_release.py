@@ -41,7 +41,12 @@ PUBLIC = (
     "src/quantreforge/data/synthetic.py",
     "src/quantreforge/data/views/__init__.py",
     "src/quantreforge/data/views/factor.py",
+    "src/quantreforge/public/__init__.py",
+    "src/quantreforge/public/__main__.py",
+    "src/quantreforge/public/replay.py",
+    "src/quantreforge/public/submission.py",
     "public-track/README.md",
+    "public-track/baseline/src/main.py",
     "public-track/catalog.json",
     "public-track/dataset-v1.json",
     "public-track/schemas/layer.schema.json",
@@ -53,6 +58,7 @@ PUBLIC = (
     "tests/test_gateway.py",
     "tests/test_offline_pi.py",
     "tests/test_public_data_snapshot.py",
+    "tests/test_public_replay.py",
 )
 
 

@@ -1,8 +1,8 @@
 # QuantReforge — Harbor research tasks
 
-75 research tasks. Public checks validate submission structure only. A public reward is **not** a benchmark score. Licensed research data, model credentials and official grading are not distributed here. Verify the independently supplied SHA-256 of `release-manifest.json` and the files it lists before use.
+75 research tasks. Harbor's public checks validate submission structure only. A public reward is **not** a benchmark score. Licensed research data, model credentials and official grading are not distributed here. Verify the independently supplied SHA-256 of `release-manifest.json` and the files it lists before use.
 
-For an offline start, see the [Public Track](public-track/README.md). Its two synthetic examples use the [research windows](tasks/research-windows.csv) but do not reproduce official results. From this checkout run `PYTHONPATH=src python -m quantreforge.data synthetic`. The published snapshot schema strings are preserved so existing manifest digests remain valid.
+For an offline start, see the [Public Track](public-track/README.md). Its two synthetic examples use the [research windows](tasks/research-windows.csv) but do not reproduce official results. From this checkout run `PYTHONPATH=src python -m quantreforge.public demo` to build, verify and replay both deterministic baselines with local qualification. The published snapshot schema strings are preserved so existing manifest digests remain valid.
 
 To copy a trusted checkout without history, caches or local files, run `PYTHONPATH=src python -m scripts.export_public_release --sha256 "$RELEASE_SHA256" --dest /path/to/new-directory`. Use the independent release manifest digest, not a dataset digest. The exporter verifies and copies only the allowlisted files.
 
