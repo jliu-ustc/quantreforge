@@ -2,27 +2,19 @@
 
 import argparse
 import ast
+import dis
 import json
 import re
 import stat
 import symtable
 import sys
 from pathlib import Path
+from types import CodeType
 
 from .prepare import TASK_IDS, canonical, unique
 
-BINARY = {
-    ".npy",
-    ".npz",
-    ".bin",
-    ".safetensors",
-    ".pt",
-    ".onnx",
-    ".pkl",
-    ".joblib",
-    ".parquet",
-}
-FX_BUILTINS = {
+MAX_MANIFEST_BYTES = 2 * 1024 * 1024
+PATCH_BUILTINS = {
     "abs",
     "all",
     "any",
@@ -44,7 +36,7 @@ FX_BUILTINS = {
     "tuple",
     "zip",
 }
-FX_METHODS = {
+PATCH_METHODS = {
     "get",
     "items",
     "keys",
@@ -72,12 +64,32 @@ def require(ok, message):
         raise ValueError(message)
 
 
-def inventory(root):
+def submission_kind(task):
+    if task.startswith("FX-"):
+        return "audit"
+    if task.startswith("IM-"):
+        return {"01": "selection", "08": "diagnosis"}.get(task[-2:], "strategy")
+    return "strategy"
+
+
+def wire_manifest(task, rows):
+    return {
+        "schema": "qb-submission/1",
+        "protocol": "qb-harbor/1",
+        "task_id": task,
+        "task_version": "4.0.0",
+        "kind": submission_kind(task),
+        "files": [r[0] for r in rows],
+        "integrity": rows,
+    }
+
+
+def inventory(root, task):
     require(
         root.is_dir() and root.resolve() == root.absolute(),
         "expected a submission directory without links",
     )
-    files, seen = set(), set()
+    rows, seen = [], set()
     total = text = 0
 
     def visit(folder):
@@ -104,17 +116,23 @@ def inventory(root):
                 and info.st_blocks * 512 >= info.st_size,
                 f"{name}: expected ordinary file without links or holes",
             )
-            files.add(name)
+            # SHA-256 hex digests have a fixed width; no need to read model bytes.
+            rows.append([name, info.st_size, "0" * 64])
             total += info.st_size
-            if not name.startswith("model/") or path.suffix.lower() not in BINARY:
+            if not name.startswith("model/"):
                 text += info.st_size
             require(
-                len(files) <= 256 and total <= 128 << 20 and text <= 4 << 20,
+                len(rows) <= 1024 and total <= 4 << 30 and text <= 32 << 20,
                 "submission too large",
             )
 
     visit(root)
-    return files
+    manifest = wire_manifest(task, rows)
+    # canonical adds a trailing newline that the transport omits.
+    require(
+        len(canonical(manifest)) - 1 <= MAX_MANIFEST_BYTES, "oversize wire manifest"
+    )
+    return set(manifest["files"])
 
 
 def check_depth(value, depth=0):
@@ -136,7 +154,9 @@ def restricted(fn, path, *, test):
         ),
         f"{path}: no decorators, defaults, annotations, type parameters or private names",
     )
-    methods = FX_METHODS | {"case", "run", "close", "keyed"} if test else FX_METHODS
+    methods = (
+        PATCH_METHODS | {"case", "run", "close", "keyed"} if test else PATCH_METHODS
+    )
     forbidden = (
         ast.Global,
         ast.Nonlocal,
@@ -151,13 +171,21 @@ def restricted(fn, path, *, test):
     )
     if test:
         forbidden += (ast.Try, ast.TryStar, ast.Raise)
-    names = FX_BUILTINS | {fn.name}
-    names.update(n.arg for n in ast.walk(fn) if isinstance(n, ast.arg))
-    names.update(
-        n.id
-        for n in ast.walk(fn)
-        if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)
-    )
+
+    # Let Python resolve comprehension targets, generator scopes and PEP 695
+    # aliases. Only actual global lookups need the worker's allowlist.
+    def check_globals(code):
+        for op in dis.get_instructions(code):
+            if op.opname == "LOAD_GLOBAL":
+                require(
+                    op.argval in PATCH_BUILTINS or op.argval == fn.name,
+                    f"{path}: disallowed Name {op.argval}",
+                )
+        for child in code.co_consts:
+            if isinstance(child, CodeType):
+                check_globals(child)
+
+    check_globals(compile(ast.Module(body=[fn], type_ignores=[]), path, "exec"))
     for node in ast.walk(fn):
         require(
             not (
@@ -167,10 +195,7 @@ def restricted(fn, path, *, test):
                     isinstance(node, ast.arg)
                     and (node.annotation or node.arg.startswith("_"))
                 )
-                or (
-                    isinstance(node, ast.Name)
-                    and (node.id.startswith("_") or node.id not in names)
-                )
+                or (isinstance(node, ast.Name) and node.id.startswith("_"))
                 or (
                     isinstance(node, ast.Attribute)
                     and (not isinstance(node.ctx, ast.Load) or node.attr not in methods)
@@ -259,7 +284,7 @@ def check_target(task, key, fn, project):
 
 def check(root: Path, task: str, *, project=None):
     require(task in TASK_IDS, "unknown task")
-    files = inventory(root)
+    files = inventory(root, task)
 
     def read(name):
         require(name in files, f"missing {name}")
@@ -390,9 +415,15 @@ def check(root: Path, task: str, *, project=None):
         )
         fn = single(path)
         require(fn.name == key.split("::")[-1], f"{path}: wrong function for {key}")
+        restricted(fn, path, test=False)
         if family == "FX":
-            restricted(fn, path, test=False)
             check_target(task, key, fn, project)
+        else:
+            signature = ast.parse("def patch(ctx, state): pass").body[0].args
+            require(
+                ast.dump(fn.args) == ast.dump(signature),
+                f"{path}: expected signature {key}(ctx, state)",
+            )
         allowed.add(path)
     require(files <= allowed, f"unexpected files: {sorted(files - allowed)}")
 

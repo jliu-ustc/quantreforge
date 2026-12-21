@@ -337,6 +337,9 @@ class GatewayMock(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(reply.status, 400)
             self.assertEqual(len(self.calls), 1)
+            self.assertEqual(
+                self.events[-2], {"event": "rejected", "status": 429, "attempt": 1}
+            )
             self.assertEqual(self.events[-1]["reason"], "request_limit")
         for invalid in (0, -1, True, 1.1):
             with self.assertRaises(ValueError):
@@ -358,7 +361,12 @@ class GatewayMock(unittest.IsolatedAsyncioTestCase):
         self.script.extend([chat("length")] * 6)
         await self.post()
         self.assertEqual(self.gateway.spent, 500)
+        self.assertIsNone(self.gateway.max_requests)
+        self.assertEqual(self.events[-2]["continuation"], p.CONTINUATIONS)
         self.assertEqual((await self.post())[0], 403)
+        self.assertEqual(
+            self.events[-1], {"event": "stopped", "reason": "continuation_limit"}
+        )
 
     async def test_disabled(self):
         self.gateway.continuations = 0

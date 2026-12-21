@@ -38,5 +38,12 @@ Research data: `/qb/data` (read-only), 2014-10-01 through 2025-03-31. Scorable r
 
 Entry: `decide(ctx, data, state)`. Output: -1, 0 or 1 per event symbol.
 
-Write your final files under `/logs/artifacts/submission/`. Submit `src/main.py` and optional `params.json` (an object).
+Write your final files under `/logs/artifacts/submission/`. Submit `src/main.py` and optional `params.json` (an object). You may split Python modules across `src/**/*.py` and store model weights of any format under `model/**`. The submission may contain at most 1,024 regular files and 4 GiB in total. The 32 MiB aggregate text limit covers all files outside `model/` (including code, JSON and Markdown). Every file under `model/` is exempt from the text limit regardless of extension, but still counts toward the total and file count.
+
+The replay Worker's current directory is temporary scratch. In `src/main.py`, use `from pathlib import Path` and resolve assets relative to the entry point: `model_dir = Path(__file__).resolve().parent.parent / "model"`.
+
+Research and replay both provide `numpy`, `scipy`, `pandas`, `scikit-learn`, `lightgbm`, `osqp`, `cvxpy`, `clarabel`, `scs`, `statsmodels`, `arch`, `xgboost`, `catboost`, `numba`, `polars`, `duckdb`, `pyarrow`, `joblib`, `cloudpickle` and `PyYAML`.
+
+Formal scoring runs two independent replays. Make both deterministic: seed `np.random` explicitly (e.g. `np.random.seed(0)` or `np.random.default_rng(0)`), set ML estimators' `random_state` and fix any other randomness. Each pass has a single 2-hour (7,200s) deadline shared by qualification and scoring; the clock does not reset between stages.
+
 The public check tests format only. Run `python -I -m quantreforge.check_submission --task AR-US-04` for an offline format and syntax check. It does not execute your code, measure performance or replace qualification or private scoring.

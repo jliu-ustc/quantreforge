@@ -121,6 +121,11 @@ class Gateway:
                         self.max_requests is not None
                         and self.requests >= self.max_requests
                     ):
+                        # Distinguish a completed 429 at the cap from an
+                        # interrupted POST with unknown usage.
+                        self.record(
+                            {"event": "rejected", "status": 429, "attempt": attempt + 1}
+                        )
                         raise Failure("request_limit")
                     wait = p.delay(attempt, reply.headers.get("Retry-After"))
                 else:
@@ -182,7 +187,7 @@ class Gateway:
                 return payload
             if index == self.continuations:
                 self.blocked = True
-                self.record({"event": "continuation_limit"})
+                self.record({"event": "stopped", "reason": "continuation_limit"})
                 return payload
             body = p.continued(route, body)
 

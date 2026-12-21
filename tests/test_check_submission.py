@@ -1,5 +1,7 @@
 import json
+import runpy
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -132,13 +134,60 @@ def test_invalid_paths(tmp_path, path):
         check(tmp_path, "AR-CN-01")
 
 
-def test_binary_and_text_limits(tmp_path):
+def public_check():
+    path = Path(__file__).resolve().parents[1] / "tasks/AR-CN-01/tests/check.py"
+    return runpy.run_path(str(path))["check"]
+
+
+@pytest.mark.parametrize("checker", [check, public_check()])
+def test_submission_quotas(tmp_path, monkeypatch, checker):
     put(tmp_path, "src/main.py", "def decide(ctx,data,state): pass")
-    put(tmp_path, "model/weights.json", "x" * (4 << 20))
+    put(tmp_path, "params.json", "{}")
+    for suffix in ("txt", "ubj", "cbm", "pkl.gz", "json", "arbitrary"):
+        put(tmp_path, "model/sub/weights." + suffix, "x")
+    # Exercise the exact byte boundaries without allocating a 4 GiB fixture.
+    original = Path.lstat
+    sizes = {"main.py": (32 << 20) - 2, "weights.arbitrary": (4 << 30) - (32 << 20) - 5}
+
+    def sized(path):
+        info = original(path)
+        if path.name not in sizes:
+            return info
+        return SimpleNamespace(
+            st_size=sizes[path.name],
+            st_blocks=1 << 23,
+            st_mode=info.st_mode,
+            st_nlink=info.st_nlink,
+        )
+
+    monkeypatch.setattr(Path, "lstat", sized)
+    checker(tmp_path, "AR-CN-01")
+    sizes["weights.arbitrary"] += 1
     with pytest.raises(ValueError, match="too large"):
+        checker(tmp_path, "AR-CN-01")
+    sizes["weights.arbitrary"] = 1
+    sizes["main.py"] += 1
+    with pytest.raises(ValueError, match="too large"):
+        checker(tmp_path, "AR-CN-01")
+
+
+def test_regular_file_count(tmp_path):
+    put(tmp_path, "src/main.py", "def decide(ctx,data,state): pass")
+    for i in range(1023):
+        put(tmp_path, f"model/{'a' * 245}/{'b' * 245}/{i:014d}", "")
+    for checker in (check, public_check()):
+        checker(tmp_path, "AR-CN-01")
+    put(tmp_path, "model/extra", "")
+    for checker in (check, public_check()):
+        with pytest.raises(ValueError, match="too large"):
+            checker(tmp_path, "AR-CN-01")
+
+
+def test_manifest_checked_before_transport(tmp_path, monkeypatch):
+    put(tmp_path, "src/main.py", "def decide(ctx,data,state): pass")
+    monkeypatch.setattr("quantreforge.check_submission.MAX_MANIFEST_BYTES", 100)
+    with pytest.raises(ValueError, match="oversize wire manifest"):
         check(tmp_path, "AR-CN-01")
-    (tmp_path / "model/weights.json").rename(tmp_path / "model/weights.NPZ")
-    check(tmp_path, "AR-CN-01")
 
 
 def test_json_depth_limit(tmp_path):
@@ -150,6 +199,99 @@ def test_json_depth_limit(tmp_path):
         else:
             with pytest.raises(ValueError, match="nesting"):
                 check(tmp_path, "AR-CN-01")
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "[x for x in ctx]; return x",
+        "{x: v for x, v in ctx.items()}; return x",
+        "sum(x for x in ctx); return x",
+        "[x for x in ctx]; return [x for v in state]",
+        "return [x for x in x]",
+    ],
+)
+def test_im08_comprehension_targets_are_local(tmp_path, statement):
+    put(tmp_path, "patches.json", '{"A":"patches/a.py"}')
+    put(tmp_path, "patches/a.py", f"def A(ctx, state): {statement}")
+    with pytest.raises(ValueError, match="disallowed Name"):
+        check(tmp_path, "IM-CN-08")
+
+
+def test_im08_type_alias_and_nested_comprehensions(tmp_path):
+    put(tmp_path, "patches.json", '{"A":"patches/a.py"}')
+    put(
+        tmp_path,
+        "patches/a.py",
+        "def A(ctx, state):\n"
+        "    type Pair[T] = tuple[T, T]\n"
+        "    type Rows = list[Pair[int]]\n"
+        "    return [sum(v for v in row) for row in ctx.values()]",
+    )
+    check(tmp_path, "IM-CN-08")
+
+
+@pytest.mark.parametrize("key", "ABC")
+def test_im08_patch_signature_and_restricted_subset(tmp_path, key):
+    put(tmp_path, "patches.json", json.dumps({key: "patches/p.py"}))
+    put(
+        tmp_path,
+        "patches/p.py",
+        f"def {key}(ctx, state):\n"
+        "    out = ctx.get('original', {}).copy()\n"
+        "    out.update({k: max(0, v) for k, v in out.items()})\n"
+        "    return out",
+    )
+    check(tmp_path, "IM-CR-08")
+    put(tmp_path, "patches/p.py", f"def {key}(state, ctx): pass")
+    with pytest.raises(ValueError, match="signature"):
+        check(tmp_path, "IM-US-08")
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "def A(ctx): pass",
+        "def A(ctx, *, state): pass",
+        "def A(ctx, state, /): pass",
+        "def A(ctx, state=None): pass",
+        "def A(ctx: dict, state): pass",
+        "def A(ctx, state) -> dict: pass",
+        "def A[T](ctx, state): pass",
+        "def B(ctx, state): pass",
+        "async def A(ctx, state): pass",
+        "@decorator\ndef A(ctx, state): pass",
+        "def A(ctx, state): pass\nx = 1",
+        *(
+            "def A(ctx, state):\n    " + stmt
+            for stmt in (
+                "import math",
+                "from math import sin",
+                "class X: pass",
+                "def inner(): pass",
+                "return lambda: ctx",
+                "global ctx2",
+                "nonlocal state2",
+                "del ctx['x']",
+                "with ctx: pass",
+                "match ctx:\n        case 1: pass",
+                "yield ctx",
+                "yield from ctx",
+                "_secret = 1",
+                "return open('x')",
+                "return ctx.run()",
+                "return ctx.__class__",
+                "ctx.get = state",
+                "return ctx.clear()",
+            )
+        ),
+    ],
+)
+def test_im08_rejects_unsafe_patch(tmp_path, source):
+    put(tmp_path, "patches.json", '{"A":"patches/a.py"}')
+    put(tmp_path, "patches/a.py", source)
+    with pytest.raises((ValueError, SyntaxError)):
+        check(tmp_path, "IM-CN-08")
 
 
 def audit(root, test, *, key=None, patch=None):
@@ -212,7 +354,7 @@ def test_fx_invalid_patch(tmp_path, source):
 def test_fx_uses_submission_text_limit(tmp_path):
     audit(tmp_path, PROPERTY + "\n#" + "x" * (70 << 10))
     check(tmp_path, "FX-CN-01")
-    audit(tmp_path, PROPERTY + "\n#" + "x" * (4 << 20))
+    audit(tmp_path, PROPERTY + "\n#" + "x" * (32 << 20))
     with pytest.raises(ValueError, match="too large"):
         check(tmp_path, "FX-CN-01")
 
@@ -274,6 +416,42 @@ def test_instructions():
         if task.startswith("IM-") and task.endswith("-08"):
             assert "trial_id" not in text and "same-session" not in text
             assert "patches.json" in text and "diagnosis.md" in text
+        if task.startswith("AR-") or (
+            task.startswith("IM-") and "02" <= task[-2:] <= "07"
+        ):
+            for phrase in (
+                "src/**/*.py",
+                "model/**",
+                "4 GiB",
+                "32 MiB",
+                "1,024",
+                'Path(__file__).resolve().parent.parent / "model"',
+                "np.random",
+                "random_state",
+                "two independent replays",
+                "7,200s",
+                "numpy",
+                "scipy",
+                "pandas",
+                "scikit-learn",
+                "lightgbm",
+                "osqp",
+                "cvxpy",
+                "clarabel",
+                "scs",
+                "statsmodels",
+                "arch",
+                "xgboost",
+                "catboost",
+                "numba",
+                "polars",
+                "duckdb",
+                "pyarrow",
+                "joblib",
+                "cloudpickle",
+                "PyYAML",
+            ):
+                assert phrase in text, (task, phrase)
         if task.startswith("AR-"):
             assert "data.session_dates" in text and "/qb/data/bars.npz" in text
             assert "non-warmup trading session" in text
