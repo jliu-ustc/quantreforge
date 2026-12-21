@@ -42,8 +42,9 @@ RUN set -eu; test "$(uname -m)" = x86_64; \
     install -d -o 10001 -g 10001 -m 0755 /work /logs/agent /logs/artifacts /tmp/harbor-pi-agent; \
     test "$(/opt/qb-cli/pi/node_modules/.bin/pi --version)" = 1.10.0; \
     python -I -c 'import sys,numpy,scipy,pandas,sklearn,lightgbm; assert sys.version_info[:3]==(3,12,10) and (numpy.__version__,scipy.__version__,pandas.__version__,sklearn.__version__,lightgbm.__version__)==("2.2.6","1.15.3","2.3.3","1.10.0","4.7.0")'
-COPY src/quantreforge/__init__.py src/quantreforge/prepare.py /usr/local/lib/python3.12/site-packages/quantreforge/
-RUN python -I -m quantreforge.prepare --help >/dev/null
+COPY src/quantreforge/__init__.py src/quantreforge/prepare.py src/quantreforge/check_submission.py /usr/local/lib/python3.12/site-packages/quantreforge/
+RUN python -I -m quantreforge.prepare --help >/dev/null && \
+    python -I -m quantreforge.check_submission --help >/dev/null
 # Harbor performs setup and file transfers as root. The task must explicitly
 # select UID 10001 for Pi, so Harbor also chowns the generated provider files.
 WORKDIR /work

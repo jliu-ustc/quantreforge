@@ -9,4 +9,4 @@ Research data: `/qb/data` (read-only), 2017-08-17 through 2025-12-31. Scorable r
 Entry: `fit(X, y, dates, meta, state) and predict(X, meta, state)`. Output: one finite prediction per eligible row in input order.
 
 Write your final files under `/logs/artifacts/submission/`. Submit `src/main.py` and optional `params.json` (an object).
-The public check tests format only. It does not measure performance or replace qualification or private scoring.
+The public check tests format only. Run `python -I -m quantreforge.check_submission --task IM-CR-02` for an offline format and syntax check. It does not execute your code, measure performance or replace qualification or private scoring.

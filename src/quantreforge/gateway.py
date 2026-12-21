@@ -2,9 +2,11 @@
 
 import argparse
 import asyncio
+import hashlib
 import json
 import os
 import time
+from contextlib import nullcontext
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -19,6 +21,10 @@ MAX_REPLY = 32 << 20
 
 class Failure(Exception):
     """Only constant, non-sensitive codes may cross the proxy boundary."""
+
+    def __init__(self, reason, *, stop_reason=None):
+        super().__init__(reason)
+        self.stop_reason = stop_reason
 
 
 class Gateway:
@@ -64,6 +70,7 @@ class Gateway:
         self.heartbeat, self.sleep, self.record = heartbeat, sleep, record
         self.spent = self.rounds = 0
         self.blocked = False
+        self.pending = None
         self.lock = asyncio.Lock()
 
     async def client_context(self, app):
@@ -74,9 +81,17 @@ class Gateway:
         ) as self.client:
             yield
 
+    async def shutdown(self, app):
+        # aiohttp drains active handlers after closing the listener. Do not let
+        # queued POSTs, retries or continuations run during that grace period.
+        self.blocked = True
+        if self.pending is not None:
+            self.pending.cancel()
+
     def app(self):
         app = web.Application(client_max_size=MAX_REPLY)
         app.cleanup_ctx.append(self.client_context)
+        app.on_shutdown.append(self.shutdown)
         for route in (p.CHAT,) if self.chat_only else (p.CHAT, p.RESPONSES, p.MESSAGES):
             app.router.add_post("/v1/" + route, self.handle)
         return app
@@ -89,13 +104,10 @@ class Gateway:
         for attempt in range(4):
             # Serialized by handle(). Count every POST, including 429 retries,
             # continuations and attempts with unknown billing after a disconnect.
-            if self.max_requests is not None:
-                if self.requests >= self.max_requests:
-                    raise Failure("request_limit")
-                self.requests += 1
-                self.record(
-                    {"event": "request", "request": self.requests, "route": route}
-                )
+            if self.max_requests is not None and self.requests >= self.max_requests:
+                raise Failure("request_limit")
+            self.requests += 1
+            self.record({"event": "request", "request": self.requests, "route": route})
             async with self.client.post(
                 f"{self.base}/{route}",
                 headers=headers,
@@ -138,7 +150,13 @@ class Gateway:
             inputs = p.estimate(body)
             tokens = p.allocate(inputs, self.spent, self.budget)
             if not tokens:
-                raise Failure("token_budget_or_context")
+                # Preserve the public error code, but disambiguate the audit event.
+                raise Failure(
+                    "token_budget_or_context",
+                    stop_reason="token_budget"
+                    if p.allocate(inputs)
+                    else "context_limit",
+                )
             self.rounds += 1
             payload, attempts = await self.request(route, {**body, limit: tokens})
             used, truncated = p.summarize(
@@ -177,7 +195,10 @@ class Gateway:
                 {"error": {"message": "invalid_request"}}, status=400
             )
         async with self.lock:
-            if self.blocked or time.monotonic() >= self.deadline:
+            if not self.blocked and time.monotonic() >= self.deadline:
+                self.blocked = True
+                self.record({"event": "stopped", "reason": "deadline"})
+            if self.blocked:
                 return web.json_response(
                     {"error": {"message": "trial_closed"}}, status=403
                 )
@@ -187,10 +208,11 @@ class Gateway:
                 else "application/json",
                 "Cache-Control": "no-store",
             }
-            pending = asyncio.create_task(self.complete(route, body))
+            pending = self.pending = asyncio.create_task(self.complete(route, body))
             out = None
+            deadline = asyncio.timeout(self.deadline - time.monotonic())
             try:
-                async with asyncio.timeout(self.deadline - time.monotonic()):
+                async with deadline:
                     if body.get("stream"):
                         # Buffer until usage, termination and continuation are known.
                         while not (
@@ -212,7 +234,12 @@ class Gateway:
                 # Unknown billing or failed streams must never be retried by the client.
                 self.blocked = True
                 reason = str(exc) if isinstance(exc, Failure) else "model_service_error"
-                self.record({"event": "stopped", "reason": reason})
+                if isinstance(exc, TimeoutError) and deadline.expired():
+                    reason = "deadline"
+                event = {"event": "stopped", "reason": reason}
+                if isinstance(exc, Failure) and exc.stop_reason:
+                    event["stop_reason"] = exc.stop_reason
+                self.record(event)
                 error = {"error": {"message": reason}}
                 if out is not None:
                     await out.write_eof(
@@ -221,6 +248,7 @@ class Gateway:
                     return out
                 return web.json_response(error, status=400)
             finally:
+                self.pending = None
                 pending.cancel()
                 await asyncio.gather(pending, return_exceptions=True)
 
@@ -236,6 +264,11 @@ def main():
     parser.add_argument("--model", default="DeepSeek-V4.1-Flash")
     parser.add_argument("--seconds", type=int, default=3600)
     parser.add_argument("--token-budget", type=int)
+    parser.add_argument(
+        "--audit-log",
+        type=Path,
+        help="Write events here and emit a close receipt on stdout",
+    )
     parser.add_argument(
         "--max-requests",
         type=int,
@@ -261,6 +294,18 @@ def main():
         parser.error(
             "QB_GATEWAY_DIR must be an empty private absolute directory (0700)"
         )
+    digest = hashlib.sha256()
+
+    def record(row):
+        line = json.dumps({"task": args.task, **row})
+        if audit is None:
+            print(line, flush=True)
+        else:
+            data = (line + "\n").encode()
+            digest.update(data)
+            audit.write(data)
+            audit.flush()
+
     gateway = Gateway(
         os.getenv("QB_BASE_URL", "https://token.pjlab.org.cn/v1"),
         os.environ.pop("QB_API_KEY", ""),
@@ -270,15 +315,32 @@ def main():
         max_requests=args.max_requests,
         chat_only=args.chat_only,
         continuations=args.continuations,
-        record=lambda row: print(json.dumps({"task": args.task, **row}), flush=True),
+        record=record,
     )
-    web.run_app(
-        gateway.app(),
-        path=str(root / f"{args.task}.sock"),
-        print=None,
-        access_log=None,
-        handler_cancellation=True,
-    )
+    with args.audit_log.open("xb") if args.audit_log else nullcontext() as audit:
+        web.run_app(
+            gateway.app(),
+            path=str(root / f"{args.task}.sock"),
+            print=None,
+            access_log=None,
+            handler_cancellation=True,
+        )
+    if args.audit_log:
+        # Independent of disk contents: only the owning process receives this
+        # receipt, and only after graceful shutdown and a successful log close.
+        print(
+            json.dumps(
+                {
+                    "task": args.task,
+                    "upstream": {"base_url": gateway.base, "model": gateway.model},
+                    "token_budget": gateway.budget,
+                    "max_requests": gateway.max_requests,
+                    "requests": gateway.requests,
+                    "tokens": gateway.spent,
+                    "sha256": digest.hexdigest(),
+                }
+            )
+        )
 
 
 if __name__ == "__main__":

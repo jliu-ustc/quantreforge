@@ -9,4 +9,4 @@ Research data: `/qb/data` (read-only), 2017-08-17 through 2025-12-31. Scorable r
 Entry: `estimate_cov(ctx, state)`. Output: daily 20 by 20 covariance matrix.
 
 Write your final files under `/logs/artifacts/submission/`. Submit `src/main.py` and optional `params.json` (an object).
-The public check tests format only. It does not measure performance or replace qualification or private scoring.
+The public check tests format only. Run `python -I -m quantreforge.check_submission --task IM-CR-04` for an offline format and syntax check. It does not execute your code, measure performance or replace qualification or private scoring.

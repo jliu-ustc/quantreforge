@@ -9,4 +9,4 @@ Research data: `/qb/data` (read-only), 2014-10-01 through 2025-03-31. Scorable r
 Entry: `scale_exposure(ctx, state)`. Output: a scalar in [0, 1] or an exposure field.
 
 Write your final files under `/logs/artifacts/submission/`. Submit `src/main.py` and optional `params.json` (an object).
-The public check tests format only. It does not measure performance or replace qualification or private scoring.
+The public check tests format only. Run `python -I -m quantreforge.check_submission --task IM-US-07` for an offline format and syntax check. It does not execute your code, measure performance or replace qualification or private scoring.

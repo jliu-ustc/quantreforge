@@ -10,4 +10,4 @@ Research data: `/qb/data` (read-only), 2016-01-04 through 2025-12-31. Scorable r
 Entry: `factor_ids`. Output: 1 to 10 distinct factor IDs.
 
 Write your final files under `/logs/artifacts/submission/`. Submit only `selection.json` with exactly one field, `factor_ids`.
-The public check tests format only. It does not measure performance or replace qualification or private scoring.
+The public check tests format only. Run `python -I -m quantreforge.check_submission --task IM-CN-01` for an offline format and syntax check. It does not execute your code, measure performance or replace qualification or private scoring.

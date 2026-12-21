@@ -10,4 +10,4 @@ Research data: `/qb/data` (read-only), 2017-08-17 through 2025-12-31. Scorable r
 Entry: `calibrate(ctx, state)`. Output: probability vector or (x_knots, y_knots).
 
 Write your final files under `/logs/artifacts/submission/`. Submit `src/main.py` and optional `params.json` (an object).
-The public check tests format only. It does not measure performance or replace qualification or private scoring.
+The public check tests format only. Run `python -I -m quantreforge.check_submission --task IM-CR-05` for an offline format and syntax check. It does not execute your code, measure performance or replace qualification or private scoring.

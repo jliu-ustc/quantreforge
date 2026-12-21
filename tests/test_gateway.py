@@ -10,7 +10,7 @@ from email.utils import format_datetime
 from unittest.mock import AsyncMock
 
 import pytest
-from aiohttp import ClientSession, UnixConnector, web
+from aiohttp import ClientConnectionError, ClientSession, UnixConnector, web
 from aiohttp.test_utils import TestClient, TestServer
 
 from quantreforge import protocol as p
@@ -291,6 +291,7 @@ class GatewayMock(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.events[-1]["attempts"], 2)
         self.assertEqual(self.gateway.spent, 600)
         self.assertEqual(self.gateway.rounds, 6)
+        self.assertEqual(self.gateway.requests, 9)
 
     async def test_incomplete_stream(self):
         self.script.append(chat()[:-14])
@@ -372,6 +373,44 @@ class GatewayMock(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sorted(r[0] for r in replies), [200, 400])
         self.assertEqual(len(self.calls), 1)
         self.assertEqual(self.gateway.spent, 100)
+        self.assertEqual(
+            self.events[-1],
+            {
+                "event": "stopped",
+                "reason": "token_budget_or_context",
+                "stop_reason": "token_budget",
+            },
+        )
+
+    async def test_shutdown_blocks_queued_post_and_cancels_retry(self):
+        waiting = asyncio.Event()
+
+        async def backoff(seconds):
+            waiting.set()
+            await asyncio.Event().wait()
+
+        self.gateway.sleep = backoff
+        self.script.extend([429, chat()])
+        active = asyncio.create_task(self.post())
+        await asyncio.wait_for(waiting.wait(), 3)
+        queued = asyncio.create_task(self.post())
+        await self.client.server.app.shutdown()
+        with self.assertRaises(ClientConnectionError):
+            await active
+        self.assertEqual((await queued)[0], 403)
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual([e["event"] for e in self.events], ["request", "retry"])
+
+    async def test_context_limit_without_cumulative_budget(self):
+        self.assertIsNone(self.gateway.budget)
+        self.assertEqual(
+            (await self.post(messages=[{"role": "user", "content": "a" * p.CONTEXT}]))[
+                0
+            ],
+            400,
+        )
+        self.assertFalse(self.calls)
+        self.assertEqual(self.events[-1]["stop_reason"], "context_limit")
 
     async def test_zero_budget(self):
         self.gateway.budget = 4096
@@ -381,7 +420,25 @@ class GatewayMock(unittest.IsolatedAsyncioTestCase):
     async def test_deadline(self):
         self.gateway.deadline = time.monotonic() - 1
         self.assertEqual((await self.post())[0], 403)
+        self.assertEqual((await self.post())[0], 403)
         self.assertFalse(self.calls)
+        self.assertEqual(self.events, [{"event": "stopped", "reason": "deadline"}])
+
+    async def test_inflight_deadline_has_no_usage(self):
+        async def timeout():
+            await asyncio.sleep(1)
+            return chat()
+
+        self.script.append(timeout)
+        self.gateway.deadline = time.monotonic() + 0.25
+        self.assertEqual((await self.post())[0], 400)
+        self.assertEqual(
+            self.events,
+            [
+                {"event": "request", "request": 1, "route": p.CHAT},
+                {"event": "stopped", "reason": "deadline"},
+            ],
+        )
 
     async def test_keepalive(self):
         async def slow():
