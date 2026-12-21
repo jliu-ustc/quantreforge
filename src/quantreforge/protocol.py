@@ -13,7 +13,7 @@ CONTEXT = 131072
 RESERVE = 4096
 CONTINUATIONS = 4
 CONTINUE = "Continue the same task from where you stopped. Give the next visible answer or tool call."
-BACKOFF = (5, 15, 45)
+MAX_ATTEMPTS = 8
 CHAT = "chat/completions"
 RESPONSES = "responses"
 MESSAGES = "messages"
@@ -77,11 +77,10 @@ def delay(index, header, jitter=random.uniform):
                     0,
                     (parsedate_to_datetime(header) - datetime.now(UTC)).total_seconds(),
                 )
-            if seconds <= 120:
-                return seconds
+            return min(seconds, 600)
         except (ValueError, TypeError, OverflowError):
             pass
-    return BACKOFF[index] * (1 + jitter(0, 0.25))
+    return min(120, 5 * 3**index * (1 + jitter(0, 0.25)))
 
 
 def normalize(route, body, model):

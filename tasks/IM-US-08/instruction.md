@@ -6,6 +6,11 @@ A also sees base {'r60': 1, 'r5': -1, 'quality': 1, 'growth': 0.3} and distribut
 B sees ordered candidates with positive volatility and vol by name. Return inv_vol_exp in [0,2] and cap in (0,0.06]. No risk_target field is allowed. Platform selects up to 45 names from a ranked pool of at most 90. Unused weight stays cash.
 C sees candidates, adv, provisional top-45 targets and executions. Return integer rebalance_interval 1..20, adj_ratio in (0,1], integer hold_buffer 0..45. First decision rebalances, then wait the current interval since last rebalance. Keep held names within count plus buffer first, then fill by ranking. Fixed platform rules enforce delayed fills, limits and mandatory exits. Every key is required. Extra keys and non-finite or out-of-range values invalidate a path.
 
+Restricted Python: each patch file must contain only one synchronous function with the original signature. No imports, decorators, defaults, annotations, type parameters, nested functions, classes, `lambda`, `global`, `nonlocal`, `del`, `with`, `match` or `yield`. Names starting with `_` are forbidden, even a discarded loop variable such as `for _, v in pairs`. No project globals or file access.
+
+- Allowed builtins: `abs all any bool dict enumerate float int len list max min range reversed round sorted str sum tuple zip`.
+- Attribute access is read-only and limited to these methods: `get items keys values copy append extend pop setdefault update`. Use `items = sorted(items)` instead of `items.sort()`.
+
 Research data: `/qb/data` (read-only), 2014-10-01 through 2025-03-31. Scorable research starts 2015-01-02. Use only observations available at each decision. Public qualification: 2023-04-03 through 2025-03-31 (500 sessions).
 
 Entry: `A(ctx, state), B(ctx, state), C(ctx, state)`. Output: exact daily module parameter dictionaries.

@@ -9,6 +9,7 @@ task_id = "AR-US-01"
 reward = "public-format-only"
 
 [agent]
+user = "10001"
 timeout_sec = 1800
 
 [environment]

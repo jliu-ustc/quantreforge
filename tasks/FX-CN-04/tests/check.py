@@ -4,8 +4,18 @@ import ast
 import json
 import re
 import stat
+import symtable
 import sys
 from pathlib import Path
+
+IM_FUNCTIONS = {
+    "02": ("fit", "predict"),
+    "03": ("update_schedule",),
+    "04": ("estimate_cov",),
+    "05": ("calibrate",),
+    "06": ("adjust_variance",),
+    "07": ("scale_exposure",),
+}
 
 
 def inventory(root):
@@ -113,7 +123,18 @@ def check(root, task):
             and len(patches) <= 2
             and all(source(path, r"patches/\w+\.py") for path in patches.values())
         )
-    return source("src/main.py", r"src/main\.py")
+    main = read("src/main.py")
+    symbols = symtable.symtable(main, "src/main.py", "exec")
+    names = {
+        s.get_name()
+        for s in symbols.get_symbols()
+        if s.is_assigned() or s.is_imported()
+    }
+    required = ("decide",) if task.startswith("AR-") else IM_FUNCTIONS[task[-2:]]
+    return names.issuperset(required) or any(
+        isinstance(node, ast.ImportFrom) and any(a.name == "*" for a in node.names)
+        for node in ast.parse(main).body
+    )
 
 
 def grade(logs, task):

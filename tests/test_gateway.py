@@ -35,14 +35,16 @@ def test_estimate_includes_tools():
 
 
 def test_backoff():
-    for header in ("121", "invalid", None, "-1"):
+    for header in ("invalid", None, "-1"):
         assert [p.delay(i, header, lambda a, b: a) for i in range(3)] == [5, 15, 45]
         assert [p.delay(i, header, lambda a, b: b) for i in range(3)] == [
             6.25,
             18.75,
             56.25,
         ]
-    assert p.delay(1, "120") == 120
+    assert p.delay(1, "300") == 300
+    assert p.delay(1, "900") == 600
+    assert p.delay(6, None) == 120
     assert p.delay(2, "0") == 0
     date = format_datetime(datetime.now(UTC) + timedelta(seconds=30))
     assert 28 < p.delay(0, date) <= 30
@@ -201,7 +203,9 @@ class GatewayMock(unittest.IsolatedAsyncioTestCase):
             if isinstance(action, dict):
                 return web.json_response(action)
             if callable(action):
-                action = await action()
+                action = await action(req)
+            if isinstance(action, web.StreamResponse):
+                return action
             return web.Response(body=action, content_type="text/event-stream")
 
         upstream = web.Application()
@@ -346,11 +350,68 @@ class GatewayMock(unittest.IsolatedAsyncioTestCase):
                 Gateway(self.gateway.base, KEY, MODEL, max_requests=invalid)
 
     async def test_429_limit(self):
-        self.script.extend([429] * 5)
+        self.script.extend([429] * 8 + [chat()])
+        self.assertEqual((await self.post())[0], 429)
+        self.assertEqual(len(self.calls), 8)
+        self.assertEqual(self.gateway.sleep.await_count, 7)
+        self.assertEqual((await self.post())[0], 200)
+        self.assertEqual(self.events[-1]["round"], 1)
+
+    async def test_long_retry_after(self):
+        def limited(seconds):
+            return web.Response(status=429, headers={"Retry-After": str(seconds)})
+
+        self.script.extend(
+            [limited(300), limited(120), limited(120), chat(), limited(90)]
+        )
+        self.assertEqual((await self.post())[0], 429)
+        self.gateway.sleep.assert_not_awaited()
+        self.assertEqual((await self.post())[0], 429)
+        self.assertEqual(self.events[-1]["reason"], "backoff_limit")
+        self.gateway.sleep.assert_awaited_once_with(120)
+        self.assertEqual((await self.post())[0], 200)
+        self.gateway.deadline = time.monotonic() + 60
         self.assertEqual((await self.post())[0], 400)
-        self.assertEqual(len(self.calls), 4)
-        self.assertEqual(self.gateway.sleep.await_count, 3)
+        self.assertEqual(self.events[-1]["reason"], "deadline")
         self.assertEqual((await self.post())[0], 403)
+        self.gateway.sleep.assert_awaited_once()
+
+    async def test_disconnect_during_backoff_allows_next_request(self):
+        waiting = asyncio.Event()
+
+        async def backoff(seconds):
+            waiting.set()
+            await asyncio.Event().wait()
+
+        self.gateway.sleep = backoff
+        self.script.extend([429, chat()])
+        active = asyncio.create_task(self.post())
+        await asyncio.wait_for(waiting.wait(), 3)
+        active.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await active
+        self.assertEqual((await asyncio.wait_for(self.post(), 3))[0], 200)
+        self.assertEqual(self.events[2], {"event": "retry_cancelled"})
+        self.assertEqual(self.events[-1]["attempts"], 1)
+
+    async def test_upstream_context_limit_allows_compaction(self):
+        def rejected(code):
+            return web.json_response(
+                {"error": {"code": code, "message": KEY}}, status=400
+            )
+
+        self.script.extend(
+            [429, rejected("context_length_exceeded"), chat(), rejected("other")]
+        )
+        status, payload = await self.post()
+        self.assertEqual(status, 400)
+        self.assertEqual(
+            json.loads(payload)["error"]["code"], "context_length_exceeded"
+        )
+        self.assertEqual(self.events[-1], {"event": "context_limit", "attempt": 2})
+        self.assertEqual((await self.post())[0], 200)
+        self.assertEqual((await self.post())[0], 400)
+        self.assertTrue(self.gateway.blocked)
 
     async def test_no_retry_on_other_status(self):
         self.script.extend([500, chat()])
@@ -409,16 +470,21 @@ class GatewayMock(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.calls), 1)
         self.assertEqual([e["event"] for e in self.events], ["request", "retry"])
 
-    async def test_context_limit_without_cumulative_budget(self):
-        self.assertIsNone(self.gateway.budget)
-        self.assertEqual(
-            (await self.post(messages=[{"role": "user", "content": "a" * p.CONTEXT}]))[
-                0
-            ],
-            400,
-        )
-        self.assertFalse(self.calls)
-        self.assertEqual(self.events[-1]["stop_reason"], "context_limit")
+    async def test_context_limit_allows_compaction(self):
+        for budget in (None, 50000):
+            self.gateway.budget = budget
+            calls = len(self.calls)
+            status, payload = await self.post(
+                messages=[{"role": "user", "content": "a" * p.CONTEXT}]
+            )
+            self.assertEqual(status, 400)
+            error = json.loads(payload)["error"]
+            self.assertEqual(error["message"], "maximum context length exceeded")
+            self.assertEqual(error["code"], "context_length_exceeded")
+            self.assertEqual(len(self.calls), calls)
+            self.assertEqual(self.events[-1]["event"], "context_limit")
+            self.script.append(chat())
+            self.assertEqual((await self.post())[0], 200)
 
     async def test_zero_budget(self):
         self.gateway.budget = 4096
@@ -433,7 +499,7 @@ class GatewayMock(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.events, [{"event": "stopped", "reason": "deadline"}])
 
     async def test_inflight_deadline_has_no_usage(self):
-        async def timeout():
+        async def timeout(req):
             await asyncio.sleep(1)
             return chat()
 
@@ -449,9 +515,12 @@ class GatewayMock(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_keepalive(self):
-        async def slow():
+        async def slow(req):
+            reply = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+            await reply.prepare(req)
             await asyncio.sleep(0.04)
-            return chat(content="done")
+            await reply.write_eof(chat(content="done"))
+            return reply
 
         self.gateway.heartbeat = 0.005
         self.script.append(slow)

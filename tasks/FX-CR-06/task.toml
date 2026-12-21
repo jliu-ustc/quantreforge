@@ -9,6 +9,7 @@ task_id = "FX-CR-06"
 reward = "public-format-only"
 
 [agent]
+user = "10001"
 timeout_sec = 1800
 
 [environment]

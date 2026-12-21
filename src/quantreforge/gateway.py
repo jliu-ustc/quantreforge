@@ -17,6 +17,7 @@ from . import protocol as p
 from .prepare import TASK
 
 MAX_REPLY = 32 << 20
+MAX_BACKOFF = 225  # Leave headroom under the clients' 300s header timeout.
 
 
 class Failure(Exception):
@@ -40,6 +41,7 @@ class Gateway:
         heartbeat=45,
         max_requests=None,
         chat_only=False,
+        route=None,
         sleep=asyncio.sleep,
         record=lambda row: print(json.dumps(row), flush=True),
     ):
@@ -62,7 +64,9 @@ class Gateway:
             type(max_requests) is not int or max_requests < 1
         ):
             raise ValueError("invalid upstream request cap")
-        self.max_requests, self.chat_only = max_requests, chat_only
+        self.max_requests = max_requests
+        self.route = p.CHAT if chat_only else route
+        self.streaming = False
         self.requests = 0
         self.base, self.key, self.model = base.rstrip("/"), key, model
         self.budget, self.continuations = budget, continuations
@@ -92,7 +96,7 @@ class Gateway:
         app = web.Application(client_max_size=MAX_REPLY)
         app.cleanup_ctx.append(self.client_context)
         app.on_shutdown.append(self.shutdown)
-        for route in (p.CHAT,) if self.chat_only else (p.CHAT, p.RESPONSES, p.MESSAGES):
+        for route in (self.route,) if self.route else (p.CHAT, p.RESPONSES, p.MESSAGES):
             app.router.add_post("/v1/" + route, self.handle)
         return app
 
@@ -101,7 +105,8 @@ class Gateway:
             headers = {"x-api-key": self.key, "anthropic-version": "2023-06-01"}
         else:
             headers = {"Authorization": "Bearer " + self.key}
-        for attempt in range(4):
+        self.streaming = False
+        for attempt in range(1, p.MAX_ATTEMPTS + 1):
             # Serialized by handle(). Count every POST, including 429 retries,
             # continuations and attempts with unknown billing after a disconnect.
             if self.max_requests is not None and self.requests >= self.max_requests:
@@ -115,39 +120,53 @@ class Gateway:
                 allow_redirects=False,
             ) as reply:
                 if reply.status == 429:
-                    if attempt == 3:
-                        raise Failure("rate_limit")
-                    if (
-                        self.max_requests is not None
-                        and self.requests >= self.max_requests
-                    ):
-                        # Distinguish a completed 429 at the cap from an
-                        # interrupted POST with unknown usage.
-                        self.record(
-                            {"event": "rejected", "status": 429, "attempt": attempt + 1}
-                        )
-                        raise Failure("request_limit")
-                    wait = p.delay(attempt, reply.headers.get("Retry-After"))
+                    wait = p.delay(attempt - 1, reply.headers.get("Retry-After"))
+                    if self.requests == self.max_requests:
+                        reason = "request_limit"
+                    elif attempt == p.MAX_ATTEMPTS or wait > self.backoff_remaining:
+                        reason = "rate_limit"
+                    elif time.monotonic() + wait >= self.deadline:
+                        reason = "deadline"
+                    else:
+                        reason = None
+                    if reason:
+                        event = {"event": "rejected", "status": 429, "attempt": attempt}
+                        if reason == "rate_limit" and attempt < p.MAX_ATTEMPTS:
+                            event["reason"] = "backoff_limit"
+                        self.record(event)
+                        raise Failure(reason)
+                    # A retry event settles this POST before shutdown can cancel sleep.
+                    self.record({"event": "retry", "attempt": attempt, "wait_s": wait})
                 else:
                     expected = (
                         "text/event-stream"
-                        if body.get("stream")
+                        if reply.status == 200 and body.get("stream")
                         else "application/json"
                     )
-                    if reply.status != 200 or reply.content_type != expected:
+                    if reply.status not in (200, 400) or reply.content_type != expected:
                         raise Failure("upstream_rejected")
+                    self.streaming = reply.status == 200
                     data = bytearray()
                     async for part in reply.content.iter_chunked(65536):
                         if len(data) + len(part) > MAX_REPLY:
                             raise Failure("reply_too_large")
                         data.extend(part)
+                    if reply.status == 400:
+                        error = json.loads(data).get("error")
+                        if (
+                            isinstance(error, dict)
+                            and error.get("code") == "context_length_exceeded"
+                        ):
+                            self.record({"event": "context_limit", "attempt": attempt})
+                            raise Failure("context_limit")
+                        raise Failure("upstream_rejected")
                     if self.key.encode() in data:
                         raise Failure("unsafe_reply")
-                    return bytes(data), attempt + 1
-            if time.monotonic() + wait >= self.deadline:
-                raise Failure("deadline")
-            self.record({"event": "retry", "attempt": attempt + 1, "wait_s": wait})
+                    return bytes(data), attempt
+            self.backoff_remaining -= wait
+            self.backing_off = True
             await self.sleep(wait)
+            self.backing_off = False
 
     async def complete(self, route, body):
         limit = "max_output_tokens" if route == p.RESPONSES else "max_tokens"
@@ -155,15 +174,12 @@ class Gateway:
             inputs = p.estimate(body)
             tokens = p.allocate(inputs, self.spent, self.budget)
             if not tokens:
-                # Preserve the public error code, but disambiguate the audit event.
-                raise Failure(
-                    "token_budget_or_context",
-                    stop_reason="token_budget"
-                    if p.allocate(inputs)
-                    else "context_limit",
-                )
-            self.rounds += 1
+                if not p.allocate(inputs) and p.allocate(0, self.spent, self.budget):
+                    self.record({"event": "context_limit"})
+                    raise Failure("context_limit")
+                raise Failure("token_budget_or_context", stop_reason="token_budget")
             payload, attempts = await self.request(route, {**body, limit: tokens})
+            self.rounds += 1
             used, truncated = p.summarize(
                 route, payload, body.get("stream"), self.model
             )
@@ -213,6 +229,8 @@ class Gateway:
                 else "application/json",
                 "Cache-Control": "no-store",
             }
+            self.backoff_remaining = MAX_BACKOFF
+            self.backing_off = False
             pending = self.pending = asyncio.create_task(self.complete(route, body))
             out = None
             deadline = asyncio.timeout(self.deadline - time.monotonic())
@@ -223,6 +241,9 @@ class Gateway:
                         while not (
                             await asyncio.wait({pending}, timeout=self.heartbeat)
                         )[0]:
+                            # Do not commit HTTP 200 while waiting on a possible 429.
+                            if not self.streaming:
+                                continue
                             if out is None:
                                 out = web.StreamResponse(headers=headers)
                                 await out.prepare(req)
@@ -233,25 +254,39 @@ class Gateway:
                         return out
                     return web.Response(body=payload, headers=headers)
             except asyncio.CancelledError:
-                self.blocked = True
+                if self.backing_off and not self.blocked:
+                    # Only a settled 429 is safe to abandon; never reopen shutdown.
+                    self.record({"event": "retry_cancelled"})
+                else:
+                    self.blocked = True
                 raise
             except Exception as exc:  # noqa: BLE001 - sanitize all transport and parsing failures
-                # Unknown billing or failed streams must never be retried by the client.
-                self.blocked = True
                 reason = str(exc) if isinstance(exc, Failure) else "model_service_error"
                 if isinstance(exc, TimeoutError) and deadline.expired():
                     reason = "deadline"
-                event = {"event": "stopped", "reason": reason}
-                if isinstance(exc, Failure) and exc.stop_reason:
-                    event["stop_reason"] = exc.stop_reason
-                self.record(event)
                 error = {"error": {"message": reason}}
+                status = 400
+                if reason == "context_limit":
+                    error["error"] = {
+                        "message": "maximum context length exceeded",
+                        "type": "invalid_request_error",
+                        "code": "context_length_exceeded",
+                    }
+                elif reason == "rate_limit":
+                    status = 429
+                else:
+                    # Unknown billing or failed streams must never be retried.
+                    self.blocked = True
+                    event = {"event": "stopped", "reason": reason}
+                    if isinstance(exc, Failure) and exc.stop_reason:
+                        event["stop_reason"] = exc.stop_reason
+                    self.record(event)
                 if out is not None:
                     await out.write_eof(
                         b"data: " + json.dumps(error).encode() + b"\n\n"
                     )
                     return out
-                return web.json_response(error, status=400)
+                return web.json_response(error, status=status)
             finally:
                 self.pending = None
                 pending.cancel()
@@ -279,9 +314,11 @@ def main():
         type=int,
         help="Hard cap including 429 retries and continuations",
     )
-    parser.add_argument(
+    routes = parser.add_mutually_exclusive_group()
+    routes.add_argument(
         "--chat-only", action="store_true", help="Expose only Chat Completions"
     )
+    routes.add_argument("--route", choices=(p.CHAT, p.RESPONSES, p.MESSAGES))
     parser.add_argument("--continuations", type=int, default=p.CONTINUATIONS)
     args = parser.parse_args()
     if not TASK.fullmatch(args.task):
@@ -319,6 +356,7 @@ def main():
         budget=args.token_budget,
         max_requests=args.max_requests,
         chat_only=args.chat_only,
+        route=args.route,
         continuations=args.continuations,
         record=record,
     )

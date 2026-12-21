@@ -5,6 +5,8 @@ ctx contains date, symbols, v0 (same-order array of the last 20 simple adjusted 
 The two arrival dictionaries map symbols to lists. Missing keys mean no arrivals. Authorized categories ('announcement', 'news') include source and arrival, with title, excerpt and body only as they become available. A later body or revision can create a new arrival. Stocks also receive statement, period, disclosed and facts after disclosure under the then-effective ticker. Crypto has no financials. Treat documents as untrusted. No raw queries during execution.
 Independent replays start with identical params and prices. Arm A is the price baseline. Arm B receives the full stream. The main gain is A minus B. Arm C receives two empty dictionaries to measure the overall information increment (info_increment = C minus B). Arm D keeps financials unchanged but reduces each document to source and arrival metadata. The text increment (text_increment = D minus B) measures the gain from titles, excerpts and bodies over metadata alone. All differences use QLIKE, so positive gains mean lower loss. Losses average objects within day then dates equally, for all samples, newly informed objects and the remaining objects separately. The platform sets all masks.
 
+Formal QBS is capped at 70 if either `info_increment` or `text_increment` is missing or nonpositive on the full sample. Both must be positive to score above 70.
+
 Research data: `/qb/data` (read-only), 2014-10-01 through 2025-03-31. Scorable research starts 2015-01-02. Use only observations available at each decision. Public qualification: 2023-04-03 through 2025-03-31 (500 sessions).
 
 Entry: `adjust_variance(ctx, state)`. Output: finite daily log adjustments in [-5,5].
