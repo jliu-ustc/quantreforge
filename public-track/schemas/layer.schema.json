@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Public Track local raw or canonical layer",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "layer", "market", "file", "size", "sha256", "semantic_sha256", "parent_sha256", "sessions", "symbols"],
+  "$defs": {"digest": {"type": "string", "pattern": "^[0-9a-f]{64}$"}},
+  "properties": {
+    "schema": {"const": "quantbench/public-layer-v1"},
+    "layer": {"enum": ["raw", "canonical"]},
+    "market": {"enum": ["CN", "CR"]},
+    "file": {"type": "string", "pattern": "^(raw|canonical)/(CN|CR)\\.npz$"},
+    "size": {"type": "integer", "minimum": 1},
+    "sha256": {"$ref": "#/$defs/digest"},
+    "semantic_sha256": {"$ref": "#/$defs/digest"},
+    "parent_sha256": {"$ref": "#/$defs/digest"},
+    "sessions": {"type": "integer", "minimum": 1},
+    "symbols": {"type": "integer", "minimum": 3}
+  }
+}

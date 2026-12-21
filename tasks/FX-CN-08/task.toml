@@ -1,0 +1,31 @@
+schema_version = "1.4"
+
+[task]
+name = "quantreforge/study_fe37a4694187"
+version = "0.1.0-dev"
+
+[metadata]
+task_id = "FX-CN-08"
+reward = "public-format-only"
+
+[agent]
+timeout_sec = 1800
+
+[environment]
+docker_image = "quantreforge-runtime:local"
+workdir = "/work"
+cpus = 2
+memory_mb = 8192
+
+[environment.healthcheck]
+command = "python -I -m quantreforge.prepare --check --mounted --data-dir /qb --task FX-CN-08 --windows-version e004b928f1f1232f7dcfb0049b8415218d13a68aec470e4f96ce4f001372c631"
+timeout_sec = 900
+retries = 1
+start_period_sec = 0
+
+[verifier]
+environment_mode = "separate"
+timeout_sec = 120
+
+[verifier.environment]
+network_mode = "no-network"

@@ -1,0 +1,11 @@
+# IM-CR-03 — update_schedule
+
+Implement update_schedule(ctx, state). The baseline fits all 60 features once on the last 126 matured dates before the window. Return {"refit": false} to keep that model or the last accepted refit. To refit today, return {"refit": true, "dates": [...], "weights": [...]}. Use distinct dates from ctx["matured_dates"] (up to 252 most recent, oldest first). Match each with a finite non-negative weight. The host normalizes a positive sum and fits the same model. No predictions or coefficients.
+ctx contains date, session (zero-based), last_refit_date, last_matured_date, coverage by matured date, and errors (up to 252 matured predictions with date, matured and mse). A label maturing this morning is usable today. Use the daily eligible pool. Prices are adjusted as of the close. Rank all features cross-sectionally using average ties, (rank - 0.5)/count - 0.5, with missing values filled at zero. The target is O(t+L+20)/O(t+L)-1 on positive quoted endpoints, ranked on valid rows. It matures at that final open. L is 1 for stocks and 2 for crypto. Ridge minimizes date-weighted mean squared error plus 0.02 times squared coefficients, without an intercept. Days have equal weight by default and assets are equal within date. Maximize mean daily Spearman RankIC. The last L+20 decisions are excluded from scoring. ICIR uses the sample standard deviation without annualization.
+
+Research data: `/qb/data` (read-only), 2017-08-17 through 2025-12-31. Scorable research starts 2018-01-01. Use only observations available at each decision. Public qualification: 2024-01-01 through 2025-12-31 (731 sessions).
+
+Entry: `update_schedule(ctx, state)`. Output: refit, dates and weights, or refit=false.
+
+Write your final files under `/logs/artifacts/submission/`. Submit `src/main.py` and optional `params.json` (an object).
+The public check tests format only. It does not measure performance or replace qualification or private scoring.

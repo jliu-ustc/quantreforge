@@ -1,0 +1,20 @@
+schema_version: 2
+n_samples: 1
+n_concurrent_trials: 1
+retry:
+  max_retries: 0
+environment:
+  type: docker
+# Pi Chat is the default. PJLab DeepSeek-V4.1-Flash also passed non-streaming
+# Responses (Codex) and Messages (Claude Code) probes. Supply all model and
+# gateway options with -a: it replaces this entire offline agent configuration.
+agents:
+  - import_path: quantreforge.offline_pi:OfflinePi
+    model_name: openai/DeepSeek-V4.1-Flash
+    base_url: http://127.0.0.1:8080/v1
+    model_api_key_name: QB_PROXY_TOKEN
+    model_api_format: openai_chat_completions
+    kwargs:
+      version: "1.10.0"
+      max_output_tokens: 81920
+      context_window: 131072

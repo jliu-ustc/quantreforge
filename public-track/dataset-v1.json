@@ -1,0 +1,27 @@
+{
+  "dataset_id": "qb-public-cncr-eod-v1",
+  "source": "synthetic",
+  "generator": "integer-bars-v1",
+  "frequency": "1d",
+  "symbols": 12,
+  "members": 10,
+  "warmup_sessions": 140,
+  "training_sessions": 126,
+  "horizon": 5,
+  "markets": {
+    "CN": {
+      "timezone": "Asia/Shanghai",
+      "calendar": "synthetic-weekdays-qualification-aligned",
+      "universe": "previous-month-end-effective-next-month",
+      "adjustment": "identity",
+      "currency": "CNY"
+    },
+    "CR": {
+      "timezone": "UTC",
+      "calendar": "daily",
+      "universe": "prior-30-complete-days-quote-volume-desc-symbol-asc",
+      "adjustment": "identity",
+      "currency": "USDT"
+    }
+  }
+}

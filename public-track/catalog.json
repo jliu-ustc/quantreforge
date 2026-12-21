@@ -1,0 +1,19 @@
+{
+  "track": "public",
+  "protocol_version": "public-v1",
+  "dataset_id": "qb-public-cncr-eod-v1",
+  "tasks": [
+    {
+      "public_task_id": "public-v1/AR-CN-03",
+      "source_task_id": "AR-CN-03",
+      "market": "CN",
+      "lag": 1
+    },
+    {
+      "public_task_id": "public-v1/AR-CR-03",
+      "source_task_id": "AR-CR-03",
+      "market": "CR",
+      "lag": 2
+    }
+  ]
+}

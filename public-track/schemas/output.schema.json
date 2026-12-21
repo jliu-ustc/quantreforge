@@ -1,0 +1,27 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Public Track synthetic build receipt, not an evaluation result",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["track", "protocol_version", "source", "dataset_id", "data_version", "windows_version", "recipe_sha256", "snapshot_sha256", "tasks"],
+  "$defs": {"digest": {"type": "string", "pattern": "^[0-9a-f]{64}$"}},
+  "properties": {
+    "track": {"const": "public"},
+    "protocol_version": {"const": "public-v1"},
+    "source": {"const": "synthetic"},
+    "dataset_id": {"const": "qb-public-cncr-eod-v1"},
+    "data_version": {"type": "string", "pattern": "^public-v1-synthetic-[0-9a-f]{16}$"},
+    "windows_version": {"$ref": "#/$defs/digest"},
+    "recipe_sha256": {"$ref": "#/$defs/digest"},
+    "snapshot_sha256": {"$ref": "#/$defs/digest"},
+    "tasks": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["AR-CN-03", "AR-CR-03"],
+      "properties": {
+        "AR-CN-03": {"$ref": "#/$defs/digest"},
+        "AR-CR-03": {"$ref": "#/$defs/digest"}
+      }
+    }
+  }
+}

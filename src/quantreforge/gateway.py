@@ -1,0 +1,285 @@
+"""One local Unix-socket gateway per Harbor trial. No SDK or model calls at import."""
+
+import argparse
+import asyncio
+import json
+import os
+import time
+from pathlib import Path
+from urllib.parse import urlsplit
+
+import aiohttp
+from aiohttp import web
+
+from . import protocol as p
+from .prepare import TASK
+
+MAX_REPLY = 32 << 20
+
+
+class Failure(Exception):
+    """Only constant, non-sensitive codes may cross the proxy boundary."""
+
+
+class Gateway:
+    def __init__(
+        self,
+        base,
+        key,
+        model,
+        *,
+        seconds=3600,
+        budget=None,
+        continuations=p.CONTINUATIONS,
+        heartbeat=45,
+        max_requests=None,
+        chat_only=False,
+        sleep=asyncio.sleep,
+        record=lambda row: print(json.dumps(row), flush=True),
+    ):
+        url = urlsplit(base)
+        local = url.scheme == "http" and url.hostname in ("127.0.0.1", "::1")
+        if (
+            not url.hostname
+            or (url.scheme != "https" and not local)
+            or url.username is not None
+            or url.query
+            or url.fragment
+            or url.path.rstrip("/") != "/v1"
+        ):
+            raise ValueError("expected trusted HTTPS /v1 endpoint or loopback mock")
+        if not key or not all(33 <= ord(c) <= 126 for c in key) or not model:
+            raise ValueError("missing or invalid upstream configuration")
+        if seconds <= 0 or continuations < 0 or (budget is not None and budget <= 0):
+            raise ValueError("invalid trial limits")
+        if max_requests is not None and (
+            type(max_requests) is not int or max_requests < 1
+        ):
+            raise ValueError("invalid upstream request cap")
+        self.max_requests, self.chat_only = max_requests, chat_only
+        self.requests = 0
+        self.base, self.key, self.model = base.rstrip("/"), key, model
+        self.budget, self.continuations = budget, continuations
+        self.deadline = time.monotonic() + seconds
+        self.heartbeat, self.sleep, self.record = heartbeat, sleep, record
+        self.spent = self.rounds = 0
+        self.blocked = False
+        self.lock = asyncio.Lock()
+
+    async def client_context(self, app):
+        async with aiohttp.ClientSession(
+            trust_env=False,
+            cookie_jar=aiohttp.DummyCookieJar(),
+            timeout=aiohttp.ClientTimeout(total=None, connect=30, sock_read=300),
+        ) as self.client:
+            yield
+
+    def app(self):
+        app = web.Application(client_max_size=MAX_REPLY)
+        app.cleanup_ctx.append(self.client_context)
+        for route in (p.CHAT,) if self.chat_only else (p.CHAT, p.RESPONSES, p.MESSAGES):
+            app.router.add_post("/v1/" + route, self.handle)
+        return app
+
+    async def request(self, route, body):
+        if route == p.MESSAGES:
+            headers = {"x-api-key": self.key, "anthropic-version": "2023-06-01"}
+        else:
+            headers = {"Authorization": "Bearer " + self.key}
+        for attempt in range(4):
+            # Serialized by handle(). Count every POST, including 429 retries,
+            # continuations and attempts with unknown billing after a disconnect.
+            if self.max_requests is not None:
+                if self.requests >= self.max_requests:
+                    raise Failure("request_limit")
+                self.requests += 1
+                self.record(
+                    {"event": "request", "request": self.requests, "route": route}
+                )
+            async with self.client.post(
+                f"{self.base}/{route}",
+                headers=headers,
+                json=body,
+                allow_redirects=False,
+            ) as reply:
+                if reply.status == 429:
+                    if attempt == 3:
+                        raise Failure("rate_limit")
+                    if (
+                        self.max_requests is not None
+                        and self.requests >= self.max_requests
+                    ):
+                        raise Failure("request_limit")
+                    wait = p.delay(attempt, reply.headers.get("Retry-After"))
+                else:
+                    expected = (
+                        "text/event-stream"
+                        if body.get("stream")
+                        else "application/json"
+                    )
+                    if reply.status != 200 or reply.content_type != expected:
+                        raise Failure("upstream_rejected")
+                    data = bytearray()
+                    async for part in reply.content.iter_chunked(65536):
+                        if len(data) + len(part) > MAX_REPLY:
+                            raise Failure("reply_too_large")
+                        data.extend(part)
+                    if self.key.encode() in data:
+                        raise Failure("unsafe_reply")
+                    return bytes(data), attempt + 1
+            if time.monotonic() + wait >= self.deadline:
+                raise Failure("deadline")
+            self.record({"event": "retry", "attempt": attempt + 1, "wait_s": wait})
+            await self.sleep(wait)
+
+    async def complete(self, route, body):
+        limit = "max_output_tokens" if route == p.RESPONSES else "max_tokens"
+        for index in range(self.continuations + 1):
+            inputs = p.estimate(body)
+            tokens = p.allocate(inputs, self.spent, self.budget)
+            if not tokens:
+                raise Failure("token_budget_or_context")
+            self.rounds += 1
+            payload, attempts = await self.request(route, {**body, limit: tokens})
+            used, truncated = p.summarize(
+                route, payload, body.get("stream"), self.model
+            )
+            self.spent += used
+            self.record(
+                {
+                    "event": "usage",
+                    "round": self.rounds,
+                    "route": route,
+                    "continuation": index,
+                    "attempts": attempts,
+                    "input_estimate": inputs,
+                    "max_tokens": tokens,
+                    "tokens": used,
+                    "spent": self.spent,
+                }
+            )
+            if self.budget is not None and self.spent > self.budget:
+                raise Failure("budget_exceeded")
+            if not truncated:
+                return payload
+            if index == self.continuations:
+                self.blocked = True
+                self.record({"event": "continuation_limit"})
+                return payload
+            body = p.continued(route, body)
+
+    async def handle(self, req):
+        route = req.path.removeprefix("/v1/")
+        try:
+            body = p.normalize(route, json.loads(await req.read()), self.model)
+        except (ValueError, TypeError, RecursionError):
+            return web.json_response(
+                {"error": {"message": "invalid_request"}}, status=400
+            )
+        async with self.lock:
+            if self.blocked or time.monotonic() >= self.deadline:
+                return web.json_response(
+                    {"error": {"message": "trial_closed"}}, status=403
+                )
+            headers = {
+                "Content-Type": "text/event-stream"
+                if body.get("stream")
+                else "application/json",
+                "Cache-Control": "no-store",
+            }
+            pending = asyncio.create_task(self.complete(route, body))
+            out = None
+            try:
+                async with asyncio.timeout(self.deadline - time.monotonic()):
+                    if body.get("stream"):
+                        # Buffer until usage, termination and continuation are known.
+                        while not (
+                            await asyncio.wait({pending}, timeout=self.heartbeat)
+                        )[0]:
+                            if out is None:
+                                out = web.StreamResponse(headers=headers)
+                                await out.prepare(req)
+                            await out.write(b": waiting\n\n")
+                    payload = await pending
+                    if out is not None:
+                        await out.write_eof(payload)
+                        return out
+                    return web.Response(body=payload, headers=headers)
+            except asyncio.CancelledError:
+                self.blocked = True
+                raise
+            except Exception as exc:  # noqa: BLE001 - sanitize all transport and parsing failures
+                # Unknown billing or failed streams must never be retried by the client.
+                self.blocked = True
+                reason = str(exc) if isinstance(exc, Failure) else "model_service_error"
+                self.record({"event": "stopped", "reason": reason})
+                error = {"error": {"message": reason}}
+                if out is not None:
+                    await out.write_eof(
+                        b"data: " + json.dumps(error).encode() + b"\n\n"
+                    )
+                    return out
+                return web.json_response(error, status=400)
+            finally:
+                pending.cancel()
+                await asyncio.gather(pending, return_exceptions=True)
+
+
+def main():
+    from dotenv import load_dotenv
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--task", required=True)
+    env = parser.add_mutually_exclusive_group()
+    env.add_argument("--env-file", type=Path, default=Path(".env"))
+    env.add_argument("--env-only", action="store_true", help="Do not load dotenv files")
+    parser.add_argument("--model", default="DeepSeek-V4.1-Flash")
+    parser.add_argument("--seconds", type=int, default=3600)
+    parser.add_argument("--token-budget", type=int)
+    parser.add_argument(
+        "--max-requests",
+        type=int,
+        help="Hard cap including 429 retries and continuations",
+    )
+    parser.add_argument(
+        "--chat-only", action="store_true", help="Expose only Chat Completions"
+    )
+    parser.add_argument("--continuations", type=int, default=p.CONTINUATIONS)
+    args = parser.parse_args()
+    if not TASK.fullmatch(args.task):
+        parser.error("invalid task ID")
+    if not args.env_only:
+        load_dotenv(args.env_file, override=True)
+    root = Path(os.getenv("QB_GATEWAY_DIR", ""))
+    if (
+        not root.is_absolute()
+        or root.is_symlink()
+        or not root.is_dir()
+        or any(root.iterdir())
+        or root.stat().st_mode & 0o077
+    ):
+        parser.error(
+            "QB_GATEWAY_DIR must be an empty private absolute directory (0700)"
+        )
+    gateway = Gateway(
+        os.getenv("QB_BASE_URL", "https://token.pjlab.org.cn/v1"),
+        os.environ.pop("QB_API_KEY", ""),
+        args.model,
+        seconds=args.seconds,
+        budget=args.token_budget,
+        max_requests=args.max_requests,
+        chat_only=args.chat_only,
+        continuations=args.continuations,
+        record=lambda row: print(json.dumps({"task": args.task, **row}), flush=True),
+    )
+    web.run_app(
+        gateway.app(),
+        path=str(root / f"{args.task}.sock"),
+        print=None,
+        access_log=None,
+        handler_cancellation=True,
+    )
+
+
+if __name__ == "__main__":
+    main()
