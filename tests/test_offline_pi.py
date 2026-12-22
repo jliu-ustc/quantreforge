@@ -57,8 +57,18 @@ def test_only_install_changed(agent):
     assert agent.options.max_turns == 12 and not agent.mcp_servers
 
 
-@pytest.mark.parametrize("fault", [None, "node", "pi", "missing"])
-def test_native_setup_installs_offline(agent, tmp_path, monkeypatch, fault):
+@pytest.mark.parametrize(
+    "fault,profile",
+    [
+        (None, ""),
+        (None, "fx"),
+        (None, "fx-charts"),
+        ("node", ""),
+        ("pi", ""),
+        ("missing", ""),
+    ],
+)
+def test_native_setup_installs_offline(agent, tmp_path, monkeypatch, fault, profile):
     # Execute the actual shell fragment against an isolated fake image root.
     home = tmp_path / "home"
     home.mkdir()
@@ -131,6 +141,20 @@ def test_native_setup_installs_offline(agent, tmp_path, monkeypatch, fault):
             check=True,
         )
         assert agent.parse_version(result.stdout) == PI_VERSION
+        # Harbor starts Pi in a fresh shell with the task's Compose PATH.
+        path = "/opt/qr-agents/node_modules/.bin:/opt/qb-env/bin:/bin:/usr/bin"
+        if profile:
+            path = f"/opt/{profile}/bin:{path}"
+        sourced = subprocess.check_output(
+            ["sh", "-c", '. ~/.nvm/nvm.sh; printf "%s" "$PATH"'],
+            env={"HOME": str(home), "PATH": path},
+            text=True,
+        ).split(":")
+        expected = [str(home / ".nvm/bin")]
+        if profile:
+            expected.append(f"/opt/{profile}/bin")
+        expected.append("/opt/qb-env/bin")
+        assert sourced[: len(expected)] == expected
     original.assert_not_awaited()
     assert [u for u, _ in commands] == ["root", None]
 

@@ -5,6 +5,8 @@ services:
     command: ["socat", "TCP-LISTEN:8080,bind=127.0.0.1,reuseaddr,fork", "UNIX-CONNECT:/run/qb.sock"]
     environment:
       QB_MANIFEST_SHA256: "${QB_MANIFEST_SHA256:?set trusted snapshot digest}"
+      OPENBLAS_CORETYPE: Haswell
+      PATH: /opt/fx/bin:/opt/qr-agents/node_modules/.bin:/opt/qb-env/bin:/usr/local/bin:/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin
     volumes:
       - type: bind
         source: "${QB_DATA_DIR:?set absolute snapshot directory}/FX-FM-07"
