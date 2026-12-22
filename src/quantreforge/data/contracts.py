@@ -7,7 +7,7 @@ import json
 from dataclasses import dataclass
 from pathlib import Path
 
-from quantreforge.prepare import TASK_IDS, unique, validate_window
+from quantreforge.prepare import MARKET_TASK_IDS, unique, validate_window
 
 TRACK = "public"
 PROTOCOL = "public-v1"
@@ -74,11 +74,11 @@ def load_contract(root: Path) -> Contract:
         or recipe["markets"] != SUPPORTED_MARKETS
     ):
         raise ValueError("unsupported synthetic recipe")
-    # Hash exactly the bytes parsed, including the other 73 registered windows.
+    # Hash exactly the bytes parsed, including the other 43 market windows.
     raw = (root / "tasks/research-windows.csv").read_bytes()
     rows = list(csv.DictReader(io.StringIO(raw.decode("utf-8"), newline="")))
     table = {row.pop("task"): row for row in rows}
-    if len(table) != len(rows) or table.keys() != TASK_IDS:
+    if len(table) != len(rows) or table.keys() != MARKET_TASK_IDS:
         raise ValueError("invalid window catalog")
     for row in table.values():
         row["sessions"] = int(row["sessions"])

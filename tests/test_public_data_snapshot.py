@@ -195,13 +195,13 @@ def test_unsupported_market_rule_fails_before_build(contract_copy, market, field
 def test_requires_full_window_catalog(contract_copy, change):
     path = contract_copy / "tasks" / WINDOWS.name
     header, *rows = path.read_text().splitlines()
-    nonpublic = next(row for row in rows if row.startswith("FX-US-01,"))
+    nonpublic = next(row for row in rows if row.startswith("IM-US-01,"))
     if change == "subset":
         rows = [row for row in rows if row.split(",")[0] in LAGS]
     elif change == "duplicate":
         rows.append(nonpublic)
     elif change == "unknown":
-        rows[rows.index(nonpublic)] = nonpublic.replace("FX-US-01", "FX-US-99")
+        rows[rows.index(nonpublic)] = nonpublic.replace("IM-US-01", "IM-US-99")
     else:
         rows.remove(nonpublic)
     path.write_text("\n".join([header, *rows]) + "\n")

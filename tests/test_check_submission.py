@@ -34,17 +34,10 @@ def put(root, name, text):
             },
         ),
         (
-            "FX-CN-01",
+            "FX-BT-01",
             {
-                "audit.json": json.dumps(
-                    {
-                        "tests": ["tests/test_a.py"],
-                        "verdict": "bug",
-                        "patches": {"modules/roster.py::classify": "patches/a.py"},
-                    }
-                ),
-                "tests/test_a.py": "def test_a(harness): assert harness.run()",
-                "patches/a.py": "def classify(members, suspended): return members",
+                "audit.json": '{"verdict":"clean"}',
+                "tests/test_audit.py": "raise RuntimeError()\ndef test_a(): pass",
             },
         ),
         (
@@ -76,7 +69,7 @@ def test_offline_no_execution(tmp_path, task, files, capsys):
         ("IM-CN-01", "selection.json", '{"factor_ids":["a","a"]}'),
         ("IM-CN-08", "patches.json", '{"A":"../escape.py"}'),
         ("IM-CN-08", "patches.json", '{"A":"foo","A":"bar"}'),
-        ("FX-CN-01", "audit.json", '{"verdict":"clean", "tests":[], "patches":{}}'),
+        ("FX-BT-01", "audit.json", '{"verdict":"clean", "tests":[], "patches":{}}'),
     ],
 )
 def test_invalid(tmp_path, task, name, text):
@@ -294,118 +287,105 @@ def test_im08_rejects_unsafe_patch(tmp_path, source):
         check(tmp_path, "IM-CN-08")
 
 
-def audit(root, test, *, key=None, patch=None):
-    data = {"verdict": "clean", "tests": ["tests/test_a.py"], "patches": {}}
-    if key:
-        data.update(verdict="bug", patches={key: "patches/a.py"})
-        put(root, "patches/a.py", patch)
-    put(root, "audit.json", json.dumps(data))
-    put(root, "tests/test_a.py", test)
-
-
-PROPERTY = "def test_a(harness):\n    assert harness.run(case=harness.case)"
-KEY = "modules/roster.py::classify"
-PATCH = "def classify(members, suspended): return sorted(members)"
+PATCH = """diff --git a/qstrader/cost.py b/qstrader/cost.py
+index 1234567..abcdef0 100644
+--- a/qstrader/cost.py
++++ b/qstrader/cost.py
+@@ -1 +1 @@
+-fee = 3
++fee = 4
+"""
 
 
 @pytest.mark.parametrize(
-    "source",
+    "verdict,patch,valid",
     [
-        "def test_a(harness): pass",
-        "def test_a(harness): assert True",
-        "def test_a(harness): assert harness.run()",
-        "def test_a(harness): assert harness.case and harness.run",
-        "def test_a(harness): assert harness.case and harness.run() and '202401-02'",
-        "@decorate\n" + PROPERTY,
-        PROPERTY + "\n    _x = 0",
-        PROPERTY + "\n    try: pass\n    except: pass",
-        PROPERTY + "\n    raise ValueError()",
-        PROPERTY + "\n    def inner(): pass",
-        PROPERTY + "\n    x = lambda: 1",
-        PROPERTY + "\n    open('ignored')",
-        PROPERTY + "\n    harness.case = {}",
-        PROPERTY + "\n    harness.other()",
-        "def test_a(harness):\n    return\n    assert harness.run(case=harness.case)",
+        ("clean", None, True),
+        ("clean", "", True),
+        ("clean", PATCH, False),
+        ("bug", PATCH, True),
+        ("bug", "", False),
+        ("bug", None, False),
+        ("other", None, False),
+        *[
+            ("bug", PATCH.replace("qstrader/cost.py", name), False)
+            for name in (
+                "qstrader/tests/a.py",
+                "tests/test_a.py",
+                "qstrader/test_cost.py",
+                "qstrader/../a.py",
+                "qstrader/config.py",
+                "qstrader/setup.cfg",
+                "basana/cost.py",
+                "/abs/a.py",
+                "qstrader/.git/a.py",
+            )
+        ],
+        *[
+            ("bug", PATCH + bad, False)
+            for bad in (
+                "GIT binary patch\n",
+                "rename to test.py\n",
+                "\x00",
+                "+++ b/x.py\n",
+            )
+        ],
+        ("bug", PATCH.replace("+++ b/qstrader", "+++ b/tests"), False),
     ],
 )
-def test_fx_invalid_clean(tmp_path, source):
-    audit(tmp_path, source)
-    with pytest.raises(ValueError):
-        check(tmp_path, "FX-CN-01")
+def test_repository_contract(tmp_path, verdict, patch, valid):
+    task = "FX-BT-01"
+    root = tmp_path / "submission"
+    put(root, "audit.json", json.dumps({"verdict": verdict}))
+    put(
+        root,
+        "tests/test_audit.py",
+        'import pytest\n@pytest.mark.parametrize("x", [1, 2])\ndef test_a(x): assert x\ndef test_b(): pass',
+    )
+    put(root, "diagnosis.md", "Unscored")
+    if patch is not None:
+        put(root, "patch.diff", patch)
+    public = runpy.run_path(
+        str(Path(__file__).resolve().parents[1] / "scripts/public_check.py")
+    )
+    assert public["check"](root, task) is valid
+    if valid:
+        check(root, task)
+        if patch:
+            project = tmp_path / "project"
+            put(project, "qstrader/cost.py", "fee = 3\n")
+            check(root, task, project=project)
+            put(project, "qstrader/cost.py", "fee = 2\n")
+            with pytest.raises(ValueError):
+                check(root, task, project=project)
+    else:
+        with pytest.raises(ValueError):
+            check(root, task)
 
 
 @pytest.mark.parametrize(
-    "source",
+    "obj",
     [
-        "def classify(x=1): return x",
-        "def classify(x: int): return x",
-        "def classify(x) -> int: return x",
-        "def classify(x): return x.run()",
-        "def classify(x): return project_helper(x)",
-        "def classify(x): yield x",
+        '{"verdict":"clean","unknown":1}',
+        '{"verdict":"clean","verdict":"clean"}',
+        "[]",
+        '{"verdict":null}',
     ],
 )
-def test_fx_invalid_patch(tmp_path, source):
-    audit(tmp_path, PROPERTY, key=KEY, patch=source)
+def test_strict_audit(tmp_path, obj):
+    put(tmp_path, "audit.json", obj)
+    put(tmp_path, "tests/test_audit.py", "def test_a(): pass")
     with pytest.raises(ValueError):
-        check(tmp_path, "FX-CN-01")
+        check(tmp_path, "FX-BT-01")
 
 
 def test_fx_uses_submission_text_limit(tmp_path):
-    audit(tmp_path, PROPERTY + "\n#" + "x" * (70 << 10))
-    check(tmp_path, "FX-CN-01")
-    audit(tmp_path, PROPERTY + "\n#" + "x" * (32 << 20))
+    put(tmp_path, "audit.json", '{"verdict":"clean"}')
+    put(tmp_path, "tests/test_audit.py", "def test_a(): pass\n#" + "x" * (70 << 10))
+    check(tmp_path, "FX-BT-01")
+    put(tmp_path, "diagnosis.md", "x" * (32 << 20))
     with pytest.raises(ValueError, match="too large"):
-        check(tmp_path, "FX-CN-01")
-
-
-def test_fx_bug_assertion(tmp_path):
-    source = "def test_a(harness):\n    if not harness.run(): assert False"
-    audit(tmp_path, source, key=KEY, patch=PATCH)
-    check(tmp_path, "FX-CN-01")
-    audit(
-        tmp_path,
-        "def test_a(harness): return; assert harness.run()",
-        key=KEY,
-        patch=PATCH,
-    )
-    with pytest.raises(ValueError, match="assert"):
-        check(tmp_path, "FX-CN-01")
-
-
-def test_fx_recursive_replacement(tmp_path):
-    patch = (
-        "def classify(members, suspended):\n"
-        "    if not members: return []\n"
-        "    return members[:1] + classify(members[1:], suspended)"
-    )
-    audit(tmp_path, PROPERTY, key=KEY, patch=patch)
-    check(tmp_path, "FX-CN-01")
-
-
-def test_fx_editable_targets_and_signatures(tmp_path):
-    root, project = tmp_path / "submission", tmp_path / "project"
-    audit(root, PROPERTY)
-    check(root, "FX-CN-01")
-    audit(root, PROPERTY, key="modules/not_editable.py::classify", patch=PATCH)
-    with pytest.raises(ValueError, match="not editable"):
-        check(root, "FX-CN-01")
-    put(
-        project,
-        "research/config.yaml",
-        json.dumps({"project": "FX-CN-01", "editable": [KEY]}),
-    )
-    put(project, "research/modules/roster.py", "raise RuntimeError()\n" + PATCH)
-    with pytest.raises(ValueError, match="not editable"):
-        check(root, "FX-CN-01", project=project)
-    audit(root, PROPERTY, key=KEY, patch="def classify(x): return x")
-    with pytest.raises(ValueError, match="signature"):
-        check(root, "FX-CN-01", project=project)
-    audit(root, "def test_a(harness): pass", key=KEY, patch=PATCH)
-    with pytest.raises(ValueError, match="assert"):
-        check(root, "FX-CN-01", project=project)
-    audit(root, PROPERTY, key=KEY, patch=PATCH)
-    check(root, "FX-CN-01", project=project)
+        check(tmp_path, "FX-BT-01")
 
 
 def test_instructions():
@@ -460,5 +440,5 @@ def test_instructions():
             assert ("Synthetic boundary cases" in text) == task.endswith("-01")
         if task.startswith("FX-"):
             assert "cp -R /qb/data/project /work/project" in text
-            assert "python -B research/run.py" in text
-            assert "harness.run(*, case=None, overrides=None)" in text
+            assert "tests/test_audit.py" in text and "patch.diff" in text
+            assert "harness" not in text and "sessions" not in text

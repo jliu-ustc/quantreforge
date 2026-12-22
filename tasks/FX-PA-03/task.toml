@@ -1,0 +1,32 @@
+schema_version = "1.4"
+
+[task]
+name = "quantreforge/study_9ac00f89e552"
+version = "0.1.0-dev"
+
+[metadata]
+task_id = "FX-PA-03"
+reward = "public-format-only"
+
+[agent]
+user = "10001"
+timeout_sec = 1800
+
+[environment]
+docker_image = "quantreforge-runtime:local"
+workdir = "/work"
+cpus = 2
+memory_mb = 8192
+
+[environment.healthcheck]
+command = "python -I -m quantreforge.prepare --check --mounted --data-dir /qb --task FX-PA-03 --windows-version edafe5abb035e9ab25cda6f7322c471ccda171fd4aa3cdac146252247115cab1"
+timeout_sec = 900
+retries = 1
+start_period_sec = 0
+
+[verifier]
+environment_mode = "separate"
+timeout_sec = 120
+
+[verifier.environment]
+network_mode = "no-network"

@@ -94,8 +94,9 @@ def test_native_setup_installs_offline(agent, tmp_path, monkeypatch, fault):
                 "pip ",
             )
         )
-        local = command.replace("/opt/qb-cli", str(tmp_path / "opt/qb-cli")).replace(
-            "/usr/local/bin", str(bin_dir)
+        # Fake image paths can contain spaces (including in a checkout-local TMPDIR).
+        local = command.replace("/opt/qb-cli", '"$HOME/../opt/qb-cli"').replace(
+            "/usr/local/bin", '"$HOME/../usr/local/bin"'
         )
         result = await asyncio.to_thread(
             subprocess.run,

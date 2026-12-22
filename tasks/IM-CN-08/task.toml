@@ -19,7 +19,7 @@ cpus = 2
 memory_mb = 8192
 
 [environment.healthcheck]
-command = "python -I -m quantreforge.prepare --check --mounted --data-dir /qb --task IM-CN-08 --windows-version e004b928f1f1232f7dcfb0049b8415218d13a68aec470e4f96ce4f001372c631"
+command = "python -I -m quantreforge.prepare --check --mounted --data-dir /qb --task IM-CN-08 --windows-version edafe5abb035e9ab25cda6f7322c471ccda171fd4aa3cdac146252247115cab1"
 timeout_sec = 900
 retries = 1
 start_period_sec = 0

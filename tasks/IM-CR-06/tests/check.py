@@ -90,21 +90,13 @@ def check(root, task):
     if "params.json" in files:
         obj("params.json")
     if task.startswith("FX-"):
-        audit = obj("audit.json")
-        tests, patches = audit["tests"], audit["patches"]
-        return (
-            set(audit) == {"verdict", "tests", "patches"}
-            and isinstance(tests, list)
-            and 1 <= len(tests) <= 4
-            and len(set(tests)) == len(tests)
-            and all(source(path, r"tests/test_\w+\.py") for path in tests)
-            and isinstance(patches, dict)
-            and (
-                (audit["verdict"] == "clean" and not patches)
-                or (audit["verdict"] == "bug" and 1 <= len(patches) <= 2)
-            )
-            and all(source(path, r"patches/\w+\.py") for path in patches.values())
-        )
+        from quantreforge.fx import submission
+
+        try:
+            submission(root, task, files)
+        except (ValueError, SyntaxError, OverflowError, RecursionError):
+            return False
+        return True
     if task.startswith("IM-") and task.endswith("-01"):
         selection = obj("selection.json")
         ids = selection["factor_ids"]

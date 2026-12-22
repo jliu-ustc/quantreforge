@@ -5,7 +5,7 @@ import pytest
 
 from quantreforge.prepare import BACKENDS, MANIFEST, main, prepare
 
-TASK = "FX-CN-03"
+TASK = "AR-CN-03"
 
 
 def sha(raw):

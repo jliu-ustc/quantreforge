@@ -5,6 +5,7 @@ src/**
 src/quantreforge/**
 !src/quantreforge/__init__.py
 !src/quantreforge/prepare.py
+!src/quantreforge/fx.py
 !src/quantreforge/check_submission.py
 !docker/
 docker/**

@@ -11,6 +11,7 @@ import sys
 from pathlib import Path
 from types import CodeType
 
+from .fx import apply_patch, metadata, parse_patch, submission
 from .prepare import TASK_IDS, canonical, unique
 
 MAX_MANIFEST_BYTES = 2 * 1024 * 1024
@@ -142,7 +143,7 @@ def check_depth(value, depth=0):
             check_depth(item, depth + 1)
 
 
-def restricted(fn, path, *, test):
+def restricted(fn, path):
     require(
         not (
             fn.decorator_list
@@ -154,9 +155,7 @@ def restricted(fn, path, *, test):
         ),
         f"{path}: no decorators, defaults, annotations, type parameters or private names",
     )
-    methods = (
-        PATCH_METHODS | {"case", "run", "close", "keyed"} if test else PATCH_METHODS
-    )
+    methods = PATCH_METHODS
     forbidden = (
         ast.Global,
         ast.Nonlocal,
@@ -169,8 +168,6 @@ def restricted(fn, path, *, test):
         ast.Yield,
         ast.YieldFrom,
     )
-    if test:
-        forbidden += (ast.Try, ast.TryStar, ast.Raise)
 
     # Let Python resolve comprehension targets, generator scopes and PEP 695
     # aliases. Only actual global lookups need the worker's allowlist.
@@ -205,81 +202,17 @@ def restricted(fn, path, *, test):
         )
 
 
-def check_property(fn, path, verdict):
-    # Ignore dead statements after an unconditional return. A conditional
-    # assertion (including `if defect: assert False`) can expose a bug.
-    nodes = []
-    for statement in fn.body:
-        if isinstance(statement, ast.Return):
-            break
-        nodes.extend(ast.walk(statement))
-    require(
-        any(isinstance(n, ast.Name) and n.id == "harness" for n in nodes)
-        and any(isinstance(n, ast.Assert) for n in nodes),
-        f"{path}: test must assert a property",
-    )
-    if verdict == "clean":
-
-        def harness(node, attr):
-            return (
-                isinstance(node, ast.Attribute)
-                and node.attr == attr
-                and isinstance(node.value, ast.Name)
-                and node.value.id == "harness"
-            )
-
+def check_project(task, patch, project):
+    roots = metadata(task)["source_roots"]
+    files = {}
+    for name in parse_patch(patch, roots):
+        source = project / name
         require(
-            any(harness(n, "case") for n in nodes)
-            and any(isinstance(n, ast.Call) and harness(n.func, "run") for n in nodes),
-            f"{path}: clean tests must use harness.case and harness.run(...)",
+            source.resolve() == project.resolve() / name and source.is_file(),
+            "missing or linked target",
         )
-        require(
-            not any(
-                isinstance(n, ast.Constant)
-                and re.search(r"(?<!\d)(?:19|20)\d\d-?\d\d-?\d\d(?!\d)", str(n.value))
-                for n in ast.walk(fn)
-            ),
-            f"{path}: properties cannot bind a particular date",
-        )
-
-
-def check_target(task, key, fn, project):
-    module, name = key.split("::")
-    if project is None and FX_PROJECT.exists():
-        project = FX_PROJECT
-    if project is not None:
-        research = project / "research"
-        # The published config.yaml is JSON. Parse signatures without imports.
-        config = json.loads((research / "config.yaml").read_text(encoding="utf-8"))
-        require(
-            isinstance(config, dict)
-            and config.get("project") == task
-            and isinstance(config.get("editable"), list)
-            and key in config["editable"],
-            f"{key}: not editable for {task}",
-        )
-        original = ast.parse((research / module).read_text(encoding="utf-8"))
-        require(
-            any(
-                isinstance(n, ast.FunctionDef)
-                and n.name == name
-                and ast.dump(n.args) == ast.dump(fn.args)
-                for n in original.body
-            ),
-            f"{key}: preserve the original signature",
-        )
-    else:
-        # A source checkout also has the task's public editable list, even
-        # when no research snapshot is mounted.
-        doc = Path(__file__).resolve().parents[2] / "tasks" / task / "instruction.md"
-        if doc.is_file():
-            editable = re.search(
-                r"Editable: (.+)\.$", doc.read_text(encoding="utf-8"), re.MULTILINE
-            )
-            require(
-                editable and key in editable[1].split(", "),
-                f"{key}: not editable for {task}",
-            )
+        files[name] = source.read_bytes()
+    apply_patch(files, patch, roots)
 
 
 def check(root: Path, task: str, *, project=None):
@@ -334,48 +267,12 @@ def check(root: Path, task: str, *, project=None):
     if "params.json" in files:
         obj("params.json")
     if family == "FX":
-        data = obj("audit.json")
-        require(
-            set(data) == {"tests", "patches", "verdict"},
-            "audit.json: expected tests, patches, verdict",
-        )
-        tests, patches, verdict = data["tests"], data["patches"], data["verdict"]
-        require(
-            isinstance(tests, list)
-            and 1 <= len(tests) <= 4
-            and all(
-                isinstance(t, str) and re.fullmatch(r"tests/test_[A-Za-z0-9_]+\.py", t)
-                for t in tests
-            )
-            and len(set(tests)) == len(tests),
-            "expected 1–4 distinct tests/test_*.py paths",
-        )
-        seen = set()
-        signature = ast.parse("def test(harness): pass").body[0].args
-        for path in tests:
-            fn = single(path)
-            require(
-                fn.name.startswith("test_")
-                and fn.name not in seen
-                and ast.dump(fn.args) == ast.dump(signature),
-                f"{path}: expected unique def test_name(harness)",
-            )
-            restricted(fn, path, test=True)
-            check_property(fn, path, verdict)
-            seen.add(fn.name)
-        require(
-            isinstance(patches, dict)
-            and (
-                (verdict == "clean" and not patches)
-                or (verdict == "bug" and 1 <= len(patches) <= 2)
-            )
-            and all(
-                re.fullmatch(r"modules/[a-z][a-z0-9_]*\.py::[a-z][a-z0-9_]*", k)
-                for k in patches
-            ),
-            "expected clean with no patches or bug with 1–2 module.py::function patches",
-        )
-        allowed = {"audit.json", "diagnosis.md", *tests}
+        audit = submission(root, task, files)
+        if project is None and FX_PROJECT.exists():
+            project = FX_PROJECT
+        if project is not None and audit["patch"]:
+            check_project(task, audit["patch"], project)
+        return
     elif family == "IM" and number == "08":
         patches = obj("patches.json")
         require(
@@ -415,15 +312,12 @@ def check(root: Path, task: str, *, project=None):
         )
         fn = single(path)
         require(fn.name == key.split("::")[-1], f"{path}: wrong function for {key}")
-        restricted(fn, path, test=False)
-        if family == "FX":
-            check_target(task, key, fn, project)
-        else:
-            signature = ast.parse("def patch(ctx, state): pass").body[0].args
-            require(
-                ast.dump(fn.args) == ast.dump(signature),
-                f"{path}: expected signature {key}(ctx, state)",
-            )
+        restricted(fn, path)
+        signature = ast.parse("def patch(ctx, state): pass").body[0].args
+        require(
+            ast.dump(fn.args) == ast.dump(signature),
+            f"{path}: expected signature {key}(ctx, state)",
+        )
         allowed.add(path)
     require(files <= allowed, f"unexpected files: {sorted(files - allowed)}")
 

@@ -10,17 +10,52 @@ from datetime import date
 from pathlib import Path
 from typing import Protocol
 
+from .fx import PROJECTS, metadata
+
 MANIFEST = "qb-manifest.json"
 INDEX = "qb-snapshot.json"
 MARKER = ".qb-verified"
 SHA = re.compile("[0-9a-f]{64}")
-TASK = re.compile(r"(AR|IM|FX)-(CN|US|CR)-[0-9]{2}")
-TASK_IDS = {
+MARKET_TASK_IDS = {
     f"{family}-{market}-{number:02}"
-    for family, count in [("AR", 7), ("IM", 8), ("FX", 10)]
+    for family, count in [("AR", 7), ("IM", 8)]
     for market in ("CN", "US", "CR")
     for number in range(1, count + 1)
 }
+
+
+FX_TASK_IDS = set(PROJECTS)
+TASK_IDS = MARKET_TASK_IDS | FX_TASK_IDS
+TASK = re.compile("|".join(sorted(TASK_IDS)))
+
+
+def repository_manifest(task, files, version):
+    identity = metadata(task)
+    if (
+        not isinstance(files, dict)
+        or not files
+        or any(
+            not safe_name(name)
+            or not name.startswith("project/")
+            or {".git", "__pycache__", ".pytest_cache"}
+            & set(name.casefold().split("/"))
+            for name in files
+        )
+        or not any(
+            name.startswith("project/" + root + "/") and name.endswith(".py")
+            for name in files
+            for root in identity["source_roots"]
+        )
+    ):
+        raise ValueError("invalid repository tree")
+    return {
+        "schema": "quantbench/repository",
+        "task": task,
+        **identity,
+        "data_version": version,
+        "files": files,
+        "snapshot_sha256": hashlib.sha256(canonical(files)).hexdigest(),
+    }
 
 
 class DownloadBackend(Protocol):
@@ -211,14 +246,20 @@ def verify_snapshot(
         if view.is_symlink() or not view.is_dir():
             raise ValueError("missing task view")
         manifest = pinned(view / MANIFEST, tasks[name])
-        if (
+        if name in FX_TASK_IDS:
+            if manifest != repository_manifest(
+                name, manifest.get("files"), obj["data_version"]
+            ):
+                raise ValueError("wrong repository identity or digest")
+        elif (
             set(manifest) != {"schema", "task", "window", "files", *versions}
             or manifest["schema"] != "quantbench/research-v2"
             or manifest["task"] != name
             or any(manifest[k] != v for k, v in versions.items())
         ):
             raise ValueError("wrong view identity or version")
-        validate_window(manifest["window"])
+        else:
+            validate_window(manifest["window"])
         verify_tree(view, manifest["files"])
         marker = canonical(
             {"index_sha256": pin, "task": name, "manifest_sha256": tasks[name]}
@@ -276,6 +317,8 @@ def prepare(
             backend=backend,
         )
     # Standalone v1 compatibility only. Never accepted by a mounted v2 healthcheck.
+    if task in FX_TASK_IDS:
+        raise ValueError("repository tasks require a pinned snapshot index")
     source = manifest or root / MANIFEST
     obj = pinned(source, pin)
     if (
