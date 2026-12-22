@@ -5,6 +5,7 @@ import asyncio
 import hashlib
 import json
 import os
+import re
 import time
 from contextlib import nullcontext
 from pathlib import Path
@@ -26,6 +27,32 @@ class Failure(Exception):
     def __init__(self, reason, *, stop_reason=None):
         super().__init__(reason)
         self.stop_reason = stop_reason
+
+
+def reply_error(data, streaming=False):
+    try:
+        for event in p.events(data, streaming):
+            error = event.get("error") if isinstance(event, dict) else None
+            if isinstance(error, dict):
+                return error
+    except (ValueError, RecursionError):
+        pass  # A malformed error body has no trustworthy identifiers.
+    return {}
+
+
+def error_fields(error, body, key):
+    """Keep only short identifiers, never messages or echoed request data."""
+    if not error:
+        return {}
+    request = json.dumps(body, ensure_ascii=False)
+    return {
+        f"error_{name}": value
+        for name in ("code", "type")
+        if isinstance(value := error.get(name), str)
+        and re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", value)
+        and key.lower() not in value.lower()
+        and value not in request
+    }
 
 
 class Gateway:
@@ -100,7 +127,7 @@ class Gateway:
             app.router.add_post("/v1/" + route, self.handle)
         return app
 
-    async def request(self, route, body):
+    async def request(self, route, body, diagnostics):
         if route == p.MESSAGES:
             headers = {"x-api-key": self.key, "anthropic-version": "2023-06-01"}
         else:
@@ -138,27 +165,44 @@ class Gateway:
                     # A retry event settles this POST before shutdown can cancel sleep.
                     self.record({"event": "retry", "attempt": attempt, "wait_s": wait})
                 else:
+                    diagnostics["http_status"] = reply.status
+                    media = reply.content_type.lower()
+                    if (
+                        "Content-Type" in reply.headers
+                        and re.fullmatch(
+                            r"[a-z0-9.+_-]{1,64}/[a-z0-9.+_-]{1,64}", media
+                        )
+                        and self.key.lower() not in media
+                    ):
+                        diagnostics["content_type"] = media
                     expected = (
                         "text/event-stream"
-                        if reply.status == 200 and body.get("stream")
+                        if body.get("stream")
                         else "application/json"
                     )
-                    if reply.status not in (200, 400) or reply.content_type != expected:
+                    rejected = reply.status != 200 or media != expected
+                    if (
+                        rejected
+                        and media != "application/json"
+                        and not media.endswith("+json")
+                    ):
                         raise Failure("upstream_rejected")
-                    self.streaming = reply.status == 200
+                    self.streaming = not rejected
                     data = bytearray()
                     async for part in reply.content.iter_chunked(65536):
                         if len(data) + len(part) > MAX_REPLY:
                             raise Failure("reply_too_large")
                         data.extend(part)
-                    if reply.status == 400:
-                        error = json.loads(data).get("error")
+                    if rejected:
+                        error = reply_error(data)
                         if (
-                            isinstance(error, dict)
+                            reply.status == 400
+                            and media == "application/json"
                             and error.get("code") == "context_length_exceeded"
                         ):
                             self.record({"event": "context_limit", "attempt": attempt})
                             raise Failure("context_limit")
+                        diagnostics.update(error_fields(error, body, self.key))
                         raise Failure("upstream_rejected")
                     if self.key.encode() in data:
                         raise Failure("unsafe_reply")
@@ -168,9 +212,10 @@ class Gateway:
             await self.sleep(wait)
             self.backing_off = False
 
-    async def complete(self, route, body):
+    async def complete(self, route, body, diagnostics):
         limit = "max_output_tokens" if route == p.RESPONSES else "max_tokens"
         for index in range(self.continuations + 1):
+            diagnostics.clear()
             inputs = p.estimate(body)
             tokens = p.allocate(inputs, self.spent, self.budget)
             if not tokens:
@@ -178,11 +223,18 @@ class Gateway:
                     self.record({"event": "context_limit"})
                     raise Failure("context_limit")
                 raise Failure("token_budget_or_context", stop_reason="token_budget")
-            payload, attempts = await self.request(route, {**body, limit: tokens})
-            self.rounds += 1
-            used, truncated = p.summarize(
-                route, payload, body.get("stream"), self.model
+            diagnostics.update(input_estimate=inputs, max_tokens=tokens)
+            payload, attempts = await self.request(
+                route, {**body, limit: tokens}, diagnostics
             )
+            self.rounds += 1
+            streaming = body.get("stream")
+            try:
+                used, truncated = p.summarize(route, payload, streaming, self.model)
+            except ValueError:
+                error = reply_error(payload, streaming)
+                diagnostics.update(error_fields(error, body, self.key))
+                raise
             self.spent += used
             self.record(
                 {
@@ -231,7 +283,10 @@ class Gateway:
             }
             self.backoff_remaining = MAX_BACKOFF
             self.backing_off = False
-            pending = self.pending = asyncio.create_task(self.complete(route, body))
+            diagnostics = {}
+            pending = self.pending = asyncio.create_task(
+                self.complete(route, body, diagnostics)
+            )
             out = None
             deadline = asyncio.timeout(self.deadline - time.monotonic())
             try:
@@ -278,6 +333,8 @@ class Gateway:
                     # Unknown billing or failed streams must never be retried.
                     self.blocked = True
                     event = {"event": "stopped", "reason": reason}
+                    if reason in ("upstream_rejected", "model_service_error"):
+                        event.update(diagnostics)
                     if isinstance(exc, Failure) and exc.stop_reason:
                         event["stop_reason"] = exc.stop_reason
                     self.record(event)

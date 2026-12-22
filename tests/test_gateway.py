@@ -413,6 +413,116 @@ class GatewayMock(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.post())[0], 400)
         self.assertTrue(self.gateway.blocked)
 
+    def assert_failure(self, reason, status, media, **fields):
+        body = self.calls[-1][2].copy()
+        tokens = body.pop("max_output_tokens" if "input" in body else "max_tokens")
+        self.assertEqual(
+            self.events[-1],
+            {
+                "event": "stopped",
+                "reason": reason,
+                "http_status": status,
+                "content_type": media,
+                "input_estimate": p.estimate(body),
+                "max_tokens": tokens,
+                **fields,
+            },
+        )
+        self.assertNotIn("private-detail", json.dumps(self.events))
+        self.assertTrue(self.gateway.blocked)
+
+    async def test_json_rejection_after_continuation(self):
+        self.gateway.budget = 10000
+        error = {
+            "code": "unsupported_parameter",
+            "type": "invalid_request_error",
+            "message": f"private-detail {KEY} fixture-input",
+        }
+        self.script.extend(
+            [responses(True), web.json_response({"error": error}, status=400)]
+        )
+        status, payload = await self.post(p.RESPONSES)
+        self.assertEqual(status, 400)
+        self.assertEqual(
+            json.loads(payload), {"error": {"message": "upstream_rejected"}}
+        )
+        self.assert_failure(
+            "upstream_rejected",
+            400,
+            "application/json",
+            error_code=error["code"],
+            error_type=error["type"],
+        )
+
+    async def test_json_bad_gateway(self):
+        error = {"code": "E.502", "type": "proxy-error", "message": "private-detail"}
+        self.script.append(web.json_response({"error": error}, status=502))
+        await self.post()
+        self.assert_failure(
+            "upstream_rejected",
+            502,
+            "application/json",
+            error_code="E.502",
+            error_type="proxy-error",
+        )
+
+    async def test_html_rejection(self):
+        self.script.append(
+            web.Response(
+                status=502,
+                body=b"private-detail",
+                headers={"Content-Type": "Text/HTML; charset=utf-8", "X-Trace": KEY},
+            )
+        )
+        await self.post()
+        self.assert_failure("upstream_rejected", 502, "text/html")
+
+    async def test_rejection_drops_echoed_identifiers(self):
+        self.script.append(
+            web.json_response(
+                {"error": {"code": KEY, "type": "fixture-input"}},
+                status=400,
+            )
+        )
+        await self.post()
+        self.assert_failure("upstream_rejected", 400, "application/json")
+
+    async def test_rejection_drops_invalid_identifiers(self):
+        self.script.append(
+            web.json_response(
+                {"error": {"code": "a" * 65, "type": "private-detail / 错误"}},
+                status=400,
+            )
+        )
+        await self.post()
+        self.assert_failure("upstream_rejected", 400, "application/json")
+
+    async def test_service_error_diagnostics(self):
+        self.script.append({"error": {"code": "busy", "message": "private-detail"}})
+        await self.post(stream=False)
+        self.assert_failure(
+            "model_service_error", 200, "application/json", error_code="busy"
+        )
+
+    async def test_disconnect_does_not_reuse_response_fields(self):
+        async def disconnect(req):
+            req.transport.close()
+            return web.Response()
+
+        self.script.extend([chat("length"), 429, disconnect])
+        await self.post()
+        body = self.calls[-1][2].copy()
+        tokens = body.pop("max_tokens")
+        self.assertEqual(
+            self.events[-1],
+            {
+                "event": "stopped",
+                "reason": "model_service_error",
+                "input_estimate": p.estimate(body),
+                "max_tokens": tokens,
+            },
+        )
+
     async def test_no_retry_on_other_status(self):
         self.script.extend([500, chat()])
         self.assertEqual((await self.post())[0], 400)
